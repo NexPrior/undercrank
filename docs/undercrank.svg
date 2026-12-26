@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="224" viewBox="0 0 1200 224" role="img" aria-labelledby="title desc">
+  <title id="title">Undercrank</title>
+  <desc id="desc">A sequence of amber film frames in motion. Native video and audio inference by NexPrior.</desc>
+  <defs>
+    <linearGradient id="background" x2="1" y2="0.2">
+      <stop stop-color="#10151b"/>
+      <stop offset="1" stop-color="#20212a"/>
+    </linearGradient>
+    <linearGradient id="film" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#fc5335"/>
+      <stop offset=".6" stop-color="#ff9044"/>
+      <stop offset="1" stop-color="#ffd08a"/>
+    </linearGradient>
+    <pattern id="ruler" width="100" height="16" patternUnits="userSpaceOnUse">
+      <path d="M0 0v15 M10 0v5 M20 0v5 M30 0v5 M40 0v5 M50 0v9 M60 0v5 M70 0v5 M80 0v5 M90 0v5 M100 0v15" stroke="#a0a6b3" stroke-width="1.5"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="224" rx="12" fill="url(#background)"/>
+  <g opacity=".34" fill="url(#ruler)">
+    <rect x="50" width="1100" height="16"/>
+    <rect x="50" width="1100" height="16" transform="translate(0 224) scale(1 -1)"/>
+  </g>
+  <text x="52" y="133" font-family="Helvetica,Arial,sans-serif" font-weight="700" font-size="94" letter-spacing="-5" fill="#faf9f5">Undercrank</text>
+  <text x="60" y="172" font-family="monospace" font-size="18" letter-spacing="3.8" fill="#efc699">NATIVE VIDEO + AUDIO INFERENCE</text>
+  <g transform="translate(831 48) skewX(-16)" stroke-width="3" fill="none">
+    <rect x="-102" width="172" height="128" rx="11" stroke="#ff743f" opacity=".13"/>
+    <rect x="-54" width="172" height="128" rx="11" stroke="#ff743f" opacity=".26"/>
+    <rect x="-6" width="172" height="128" rx="11" stroke="#ff743f" opacity=".48"/>
+    <rect x="42" width="172" height="128" rx="11" stroke="#ff8a48" opacity=".7"/>
+    <rect x="90" width="172" height="128" rx="11" stroke="#ffa15a"/>
+    <rect x="138" width="172" height="128" rx="11" fill="url(#film)"/>
+    <path d="M205 33v62l52-31z" fill="#181b22"/>
+    <path d="M153 12h144M153 116h144" stroke="#181b22" stroke-width="6" stroke-dasharray="9 10"/>
+  </g>
+</svg>

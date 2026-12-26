@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.25)
+project(use_undercrank LANGUAGES C CXX)
+find_package(undercrank 0.1 CONFIG REQUIRED)
+
+add_executable(uc-c generate.c)
+set_target_properties(uc-c PROPERTIES C_STANDARD 11 LINKER_LANGUAGE CXX)
+add_executable(uc-cpp generate.cpp)
+foreach(example IN ITEMS uc-c uc-cpp)
+  target_link_libraries(${example} PRIVATE undercrank::undercrank)
+endforeach()
+
+enable_testing()
+add_test(NAME defaults COMMAND uc-c --defaults)
+add_test(NAME device COMMAND uc-cpp --device)
+set_tests_properties(defaults PROPERTIES LABELS cpu)
+set_tests_properties(device PROPERTIES LABELS gpu)

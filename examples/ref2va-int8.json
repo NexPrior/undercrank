@@ -1,0 +1,23 @@
+{
+  "models": {
+    "task": "ref2va",
+    "tokenizer": "models/tokenizer/tokenizer.json",
+    "text_encoder": "models/qwen-int8.safetensors",
+    "transformer": "models/ref2va-int8-convrot.safetensors",
+    "video_vae": "models/vae",
+    "audio_vae": "models/audio_vae"
+  },
+  "adapters": [
+    {"kind": "ref_turbo_v11", "path": "models/ref-turbo-v11.safetensors", "strength": 1}
+  ],
+  "media": [{"kind": "image", "rgb": "build-release/reference.rgb", "width": 768, "height": 448}],
+  "prompt": "A blue cube rolling across a white table.",
+  "frames": 124,
+  "width": 768,
+  "height": 448,
+  "seed": 42,
+  "mode": "balanced",
+  "steps": 8,
+  "video_shift": 6,
+  "audio_shift": 3
+}
