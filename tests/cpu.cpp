@@ -380,6 +380,32 @@ int main() try {
         expect(layers.empty());
         Fixture f;
         const VideoGrid grid{102,84,48};
+        // 345 frames at 768 x 1344 need 2,527,451,136 BF16 QKV elements.
+        expect(detail::crisp_backbone_bytes(grid)==411369ull*5*2048*2);
+        expect(detail::crisp_backbone_bytes({102,48,84})==detail::crisp_backbone_bytes(grid));
+        expect(detail::crisp_backbone_bytes({1024,128,64})==(8388608ull+1025)*5*2048*2);
+        reject([]{detail::crisp_backbone_bytes({1025,1,1});});
+        reject([]{detail::crisp_backbone_bytes({7,0,1});});
+        reject([]{detail::crisp_backbone_bytes({7,513,1});});
+        try {
+            decode_crisp({}, {},grid,{});
+            throw std::runtime_error("empty CrispVAE input accepted");
+        } catch (const std::invalid_argument& e) {
+            expect(std::string_view(e.what()).find("9870336 latent values")!=std::string_view::npos);
+        }
+        Models models;
+        models.crisp_vae=f.path;
+        Request r{};
+        r.frames=22; r.height=2048; r.width=1056;
+        for (Mode mode:{Mode::quality,Mode::fast}) {
+            r.denoise.mode=mode;
+            try {
+                generate(models,r,[](Stage,int,int)->bool {throw std::logic_error("late grid check");});
+                throw std::runtime_error("oversized CrispVAE frame accepted");
+            } catch (const std::invalid_argument& e) {
+                expect(std::string_view(e.what()).find("CrispVAE latent grid 7x128x66")!=std::string_view::npos);
+            }
+        }
         const auto fp32=detail::video_decode_bytes(f.path,grid,false,false,false,false);
         const auto bf16=detail::video_decode_bytes(f.path,grid,true,true,true,false);
         const auto fp8=detail::video_decode_bytes(f.path,grid,true,true,true,true);

@@ -130,6 +130,8 @@ Result Session::run(const Request& request,const Progress& progress) {
         if (a.kind==AdapterKind::ref_turbo_v11) throw std::invalid_argument("Ref Turbo requires Ref2VA");
     const bool crisp=!m.crisp_vae.empty();
     const auto [reduced,gpu_rgb,fp8_ffn,video_cudnn]=detail::decoder_options(request,crisp);
+    const VideoGrid grid{g.frames,g.height,g.width};
+    const auto crisp_minimum=crisp ? detail::crisp_backbone_bytes(grid) : 0;
     detail::require_backends(backend,video_cudnn);
     bool cache=active(request.reuse_conditions,true);
     bool keep=active(request.keep_layers,true);
@@ -174,6 +176,16 @@ Result Session::run(const Request& request,const Progress& progress) {
     if (needs_audio && m.audio_vae_dir.empty())
         throw std::invalid_argument("audio input or decoding requires an audio VAE");
     report(Stage::text);
+    if (crisp) {
+        // Cached layers can be released before decoding. Only reject a
+        // provably impossible allocation here, not a transient low free count.
+        std::size_t available,total;
+        check_cuda(cudaMemGetInfo(&available,&total),"CrispVAE device capacity");
+        if (crisp_minimum>total)
+            throw std::length_error("CrispVAE backbone alone needs "+std::to_string(crisp_minimum)+
+                                    " bytes, device capacity is "+std::to_string(total)+
+                                    " bytes. Reduce resolution or frame count.");
+    }
     Standardization vstats(m.video_vae_dir,24);
     std::optional<Standardization> astats;
     if (needs_audio) astats.emplace(m.audio_vae_dir,32);
@@ -349,7 +361,6 @@ Result Session::run(const Request& request,const Progress& progress) {
         throw std::runtime_error("conditioning rows changed during denoising");
     report(Stage::video,options.steps);
     if (!layers.empty() && impl_->resident.automatic) {
-        VideoGrid grid{g.frames,g.height,g.width};
         auto bytes=crisp ? detail::crisp_decode_bytes(m.crisp_vae,grid) :
             detail::video_decode_bytes(m.video_vae_dir,grid,reduced,gpu_rgb,video_cudnn,fp8_ffn);
         impl_->resident.prepare(bytes);
@@ -366,8 +377,8 @@ Result Session::run(const Request& request,const Progress& progress) {
         else if (reduced) result.video_decode={"host_rgb_bf16","fusion_disabled"};
         else result.video_decode={"host_rgb_fp32",request.bf16_video==Toggle::off ?
                                                     "bf16_disabled":"mode_precision"};
-        auto raw=crisp ? decode_crisp(m.crisp_vae,m.video_vae_dir,{g.frames,g.height,g.width},z,fp8_ffn)
-                       : decode_video(m.video_vae_dir,{g.frames,g.height,g.width},z,{},reduced);
+        auto raw=crisp ? decode_crisp(m.crisp_vae,m.video_vae_dir,grid,z,fp8_ffn)
+                       : decode_video(m.video_vae_dir,grid,z,{},reduced);
         if (raw.size()!=std::size_t(request.frames)*request.height*request.width*3)
             throw std::runtime_error("unexpected reconstructed video length");
         constexpr float mean[]={.485f,.456f,.406f},stddev[]={.229f,.224f,.225f};

@@ -13,6 +13,25 @@ namespace undercrank {
 namespace {
 using namespace detail;
 constexpr int width=2048, group=512, threads=256;
+// Row IDs and per-frame kernels fit in int. Full-clip feature offsets
+// (especially the three interleaved QKV projections) require 64 bits.
+static_assert(sizeof(std::size_t)>=8);
+struct CrispGrid {
+    int area,tokens,rows;
+    explicit CrispGrid(VideoGrid grid) {
+        auto [t,h,w]=grid;
+        if (t<2 || t>1024 || h<1 || w<1 || h>512 || w>512 || h*w>8192)
+            throw std::invalid_argument("CrispVAE latent grid "+std::to_string(t)+"x"+
+                std::to_string(h)+"x"+std::to_string(w)+
+                " requires T=2..1024, H and W=1..512, H*W<=8192 (output up to 2097152 pixels per frame)");
+        area=h*w;
+        tokens=t*area;
+        rows=tokens+5*((t+4)/5);
+    }
+};
+__host__ __device__ constexpr std::size_t features(int rows) {
+    return std::size_t(rows)*width;
+}
 using Device=Buffer<BF>;
 using Shape=std::vector<std::size_t>;
 int blocks(int count) {return (count+threads-1)/threads;}
@@ -89,7 +108,7 @@ __global__ void select_rows(const BF* x,BF* y,const int* order,int n) {
 __global__ void store_rows(const BF* x,BF* y,const int* order) {
     int i=blockIdx.x;
     for (int j=threadIdx.x;j<width;j+=threads)
-        y[order[i]*width+j]=x[i*width+j];
+        y[features(order[i])+j]=x[i*width+j];
 }
 struct Window {int begin,queries,keys;};
 struct Layout {
@@ -132,7 +151,7 @@ struct Layout {
 // Four learned pooling queries select temporally relevant features per pixel.
 __global__ void logits(const BF* keys,const BF* query,float* scores) {
     int i=blockIdx.x,d=threadIdx.x;
-    float x=float(keys[i*64+d]*query[(i%4)*64+d]);
+    float x=float(keys[std::size_t(i)*64+d]*query[(i%4)*64+d]);
     float value=sum(x);
     if (!d) scores[i]=float(BF(value))*.125f;
 }
@@ -143,7 +162,7 @@ __global__ void temporal_pool(const BF* x,BF* y,const float* scores,int area,int
     for (int t=0;t<frames;++t) peak=fmaxf(peak,scores[(t*area+pixel)*4+head]);
     for (int t=0;t<frames;++t) {
         int idx=t*area+pixel;
-        float a=float(x[idx*width+c]);
+        float a=float(x[features(idx)+c]);
         float weight=expf(scores[idx*4+head]-peak);
         mu+=a;sq+=a*a;pool+=a*weight;total+=weight;
     }
@@ -262,9 +281,9 @@ struct Decoder {
     int tile;
     Device x,tmp,wide,work,anchor;
     std::unique_ptr<VideoFFN> ffn;
-    Decoder(const Checkpoint& weights,VideoGrid g,bool fp8)
-        : file(weights),t(g.frames),h(g.height),w(g.width),area(h*w),tokens(t*area),
-          n(tokens+5*((t+4)/5)),tile(std::min(n,batch)),x(n*width),tmp((fp8?VideoFFN::padded(tile):tile)*width),
+    Decoder(const Checkpoint& weights,VideoGrid g,CrispGrid shape,bool fp8)
+        : file(weights),t(g.frames),h(g.height),w(g.width),area(shape.area),tokens(shape.tokens),
+          n(shape.rows),tile(std::min(n,batch)),x(features(n)),tmp((fp8?VideoFFN::padded(tile):tile)*width),
           wide((fp8?VideoFFN::padded(tile):tile)*16384),work(tile*8192),anchor(area*group) {
         if (fp8) ffn=std::make_unique<VideoFFN>(tile);
     }
@@ -315,10 +334,10 @@ struct Decoder {
         linear("x_embedder",input.data(),x.data(),tokens,24,width);
         auto reg=get("register_tokens",{1,4,width});
         for (int i=tokens;i<n;i+=5) {
-            copy(x.data()+i*width,reg,4*width,s);
-            check_cuda(cudaMemsetAsync(x.data()+(i+4)*width,0,width*2,s),"global padding");
+            copy(x.data()+features(i),reg,4*width,s);
+            check_cuda(cudaMemsetAsync(x.data()+features(i+4),0,width*2,s),"global padding");
         }
-        Device keys(tokens*256),pooled(area*3*width),expanded(area*9*group),value(area*group);
+        Device keys(std::size_t(tokens)*256),pooled(area*3*width),expanded(area*9*group),value(area*group);
         Buffer<float> scores(tokens*4);
         linear("anchor.k_proj",x.data(),keys.data(),tokens,width,256,0,false);
         logits<<<tokens*4,64,0,s>>>(keys.data(),get("anchor.query",{4,64}),scores.data());
@@ -334,7 +353,7 @@ struct Decoder {
     void inject(int id) {
         for (int start=0;start<tokens;start+=tile) {
             auto rows=std::min(tile,tokens-start);
-            auto dst=x.data()+start*width;
+            auto dst=x.data()+features(start);
             concat<<<rows,threads,0,s>>>(dst,anchor.data(),work.data(),start,area);
             linear("tap_gate."+std::to_string(id),work.data(),wide.data(),rows,2560,512);
             modulate<<<rows,threads,0,s>>>(wide.data(),anchor.data(),start,area);
@@ -346,7 +365,7 @@ struct Decoder {
         Layout table[2];
         for (int i=0;i<2;++i) table[i].prepare({t,h,w},i,s);
         int longest=std::max(table[0].longest,table[1].longest);
-        Device qkv(n*3*width),out(n*width),region(longest*3*width),response(longest*width);
+        Device qkv(3*features(n)),out(features(n)),region(longest*3*width),response(longest*width);
         for (int i=0;i<24;++i) {
             if (i==20) inject(0);
             auto& windows=table[i%2];
@@ -354,8 +373,8 @@ struct Decoder {
             auto gamma=get(name+"norm1.weight",{width});
             for (int start=0;start<n;start+=tile) {
                 int rows=std::min(tile,n-start);
-                auto dst=qkv.data()+start*3*width;
-                normalize_tokens<<<rows,threads,0,s>>>(x.data()+start*width,tmp.data(),gamma,nullptr);
+                auto dst=qkv.data()+3*features(start);
+                normalize_tokens<<<rows,threads,0,s>>>(x.data()+features(start),tmp.data(),gamma,nullptr);
                 linear(name+"attn.to_qkv",tmp.data(),dst,rows,width,3*width);
                 prepare_heads<<<rows*64,64,0,s>>>(dst,start,tokens,h,w,i%2);
             }
@@ -369,8 +388,8 @@ struct Decoder {
             auto mid=get(name+"norm2.weight",{width});
             for (int start=0;start<n;start+=tile) {
                 int rows=std::min(tile,n-start);
-                auto dst=x.data()+start*width;
-                linear(name+"attn.to_out",out.data()+start*width,tmp.data(),rows,width,width);
+                auto dst=x.data()+features(start);
+                linear(name+"attn.to_out",out.data()+features(start),tmp.data(),rows,width,width);
                 add<<<blocks(rows*width),threads,0,s>>>(dst,tmp.data(),rows*width,first);
                 normalize_tokens<<<rows,threads,0,s>>>(dst,tmp.data(),mid,nullptr);
                 if (ffn) {
@@ -404,7 +423,7 @@ struct Decoder {
         for (int f=0;f<t;++f) {
             for (int start=0;start<area;start+=tile) {
                 int rows=std::min(tile,area-start);
-                normalize_tokens<<<rows,threads,0,s>>>(x.data()+(f*area+start)*width,tmp.data(),gamma,beta);
+                normalize_tokens<<<rows,threads,0,s>>>(x.data()+features(f*area+start),tmp.data(),gamma,beta);
                 linear("proj_out",tmp.data(),base.data()+start*3072,rows,width,3072);
                 linear("detail.detail_in",tmp.data(),latent.data()+start*3072,rows,width,3072);
             }
@@ -463,11 +482,15 @@ struct Decoder {
 };
 } // namespace
 
+std::size_t detail::crisp_backbone_bytes(VideoGrid g) {
+    return 5*features(CrispGrid(g).rows)*sizeof(BF); // x, QKV, out
+}
+
 // The file bounds resident BF16 parameters. Window attention and the
 // full-resolution detail pass have disjoint temporary lifetimes.
 std::size_t detail::crisp_decode_bytes(const std::filesystem::path& path,VideoGrid g) {
-    const std::size_t area=std::size_t(g.height)*g.width;
-    const auto n=g.frames*area+5*((g.frames+4)/5);
+    const CrispGrid shape(g);
+    const std::size_t area=shape.area,n=shape.rows;
     const auto tile=std::min<std::size_t>(n,Decoder::batch);
     const auto live=n*width+tile*(width+16384+8192)+area*group;
     const auto windows=4*width*(n+5*area+10);
@@ -477,16 +500,18 @@ std::size_t detail::crisp_decode_bytes(const std::filesystem::path& path,VideoGr
 
 std::vector<float> decode_crisp(const std::filesystem::path& path,const std::filesystem::path& directory,
                                 VideoGrid g,std::span<const float> latent,bool fp8_ffn) {
-    auto [t,h,w]=g;
-    if (t<2 || t>1024 || h<1 || w<1 || h>512 || w>512 || h*w>8192 || t*h*w>262144 ||
-        latent.size()!=std::size_t(t*h*w)*24) throw std::invalid_argument("invalid CrispVAE grid");
+    const CrispGrid shape(g);
+    const auto expected=std::size_t(shape.tokens)*24;
+    if (latent.size()!=expected)
+        throw std::invalid_argument("CrispVAE expected "+std::to_string(expected)+
+                                    " latent values, got "+std::to_string(latent.size()));
     Checkpoint ck(path);
     for (auto [key,value]:std::array<std::pair<const char*,const char*>,7>{{
         {"tela.arch","h3_perceiver_fast_vae"},{"tela.num_layers","24"},{"tela.tap_at","20"},
         {"tela.q_dil","1,1,2,4"},{"tela.f_depth","1"},{"tela.use_detail","1"},{"tela.use_anchor","1"}}})
         if (!ck.metadata().contains(key) || ck.metadata().at(key)!=value)
             throw std::invalid_argument(std::string("unsupported CrispVAE metadata: ")+key);
-    Decoder decoder(ck,g,fp8_ffn);
+    Decoder decoder(ck,g,shape,fp8_ffn);
     decoder.initialize(latent,detail::Standardization(directory,24));
     decoder.backbone();
     return decoder.frames();

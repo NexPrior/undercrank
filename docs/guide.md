@@ -374,6 +374,15 @@ decoder in any mode. Set `bf16_video` to `auto` or `on`. The
 original VAE directory is still required for normalization and conditioning.
 This changes the decoder and should be evaluated separately from attention.
 
+CrispVAE keeps the full clip's transformer features on the GPU. For
+example, 345 frames at 768 × 1344 produce a 102 × 84 × 48 latent grid.
+The decoder supports this grid in both modes. Each frame can contain up
+to 8,192 latent positions (2,097,152 output pixels). Before denoising,
+Undercrank checks the grid dimensions and rejects clips whose backbone
+activations alone exceed the GPU's total memory. Weights, workspaces and
+other GPU users also affect whether a clip fits. Reduce the frame count
+or resolution if memory is tight. The engine keeps the selected decoder.
+
 ### Memory planning
 
 A mode fixes the inference policy. The runtime plans placement, transfer

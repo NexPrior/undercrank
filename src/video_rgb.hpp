@@ -3,6 +3,8 @@
 
 namespace undercrank::detail {
 std::size_t video_decode_bytes(const std::filesystem::path&,VideoGrid,bool reduced,bool gpu_rgb,bool cudnn,bool fp8);
+// Validates the latent grid and counts the simultaneously live backbone tensors.
+std::size_t crisp_backbone_bytes(VideoGrid);
 std::size_t crisp_decode_bytes(const std::filesystem::path&,VideoGrid);
 std::size_t rgb_workspace_bytes(VideoGrid,Tiles={});
 // GPU blending is required on this path. Allocation errors propagate.
