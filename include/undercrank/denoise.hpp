@@ -4,9 +4,10 @@
 #include "memory.hpp"
 #include "weights.hpp"
 #include <functional>
+#include <optional>
 
 namespace undercrank {
-enum class Mode { reference, balanced, fast, experimental };
+enum class Mode { quality=1, fast };
 enum class Attention { automatic, native, cudnn, sage };
 enum class Toggle { automatic, off, on };
 struct DenoiseOptions {
@@ -14,11 +15,12 @@ struct DenoiseOptions {
     float video_shift = 12, audio_shift = 3;
     float condition_time = .999f;
     std::size_t reserve_bytes = 1ull<<30;
-    int max_device_blocks = 50;
+    // Zero plans placement from free VRAM. 1..50 fixes device capacity including transfer slots.
+    int max_device_blocks = 0;
     std::function<void(int)> on_step;
     std::vector<Adapter> adapters;
     bool integrated_turbo=false;
-    Mode mode=Mode::reference;
+    Mode mode{}; // Required. Zero is invalid.
     Attention attention=Attention::automatic;
     Toggle fusion=Toggle::automatic;
     // Fixed fraction of eligible 64-key video tiles, in percent.
@@ -28,17 +30,14 @@ struct DenoiseOptions {
     // Positive values select by mean + tau * standard deviation.
     // At most one of sparse_tau and sparse_keep_percent may be nonzero.
     float sparse_tau=0;
-    // Allow automatic routing on the validated fast Ref Turbo profile.
+    // Fast uses dynamic sparse attention from step 2, regardless of checkpoint or sampler.
     bool fast_sparse=true;
-    // One-based override. Zero uses the mode default when routing is active.
+    // One-based override. Zero starts at step 2.
     int sparse_start_step=0;
-    // Optional dynamic threshold override for updates 4 through 7 of 8.
-    float sparse_middle_tau=0;
-    bool middle_sparse_step(int update) const {
-        return sparse_middle_tau>0 && update>=4 && update<=7;
-    }
+    // Unset follows the preset. Zero disables the override on updates 4-7.
+    std::optional<float> sparse_middle_tau;
     int first_sparse_step() const {
-        return sparse_start_step ? sparse_start_step : (mode==Mode::fast ? 2 : 3);
+        return sparse_start_step ? sparse_start_step : 2;
     }
 };
 
@@ -51,6 +50,7 @@ struct DenoiseStats {
     std::size_t pinned_bytes=0;
     bool reused_conditions=false, reused_layers=false;
     std::size_t free_after_load=0;
+    std::size_t retained_blocks=0; // Session cache after planning for decode.
     // First update uploads each resident layer once while earlier layers run.
     bool pipelined_upload=false;
     double sparse_retained_percent=0;
@@ -65,5 +65,5 @@ struct DenoiseStats {
 using Observer = std::function<void(int, const std::string&, std::span<const float>)>;
 DenoiseStats denoise(const Checkpoint& weights, const PackedLayout& layout,
                      std::span<const float> text, std::span<float> video, std::span<float> audio,
-                     DenoiseOptions options = {}, const Observer& observer = {});
+                     DenoiseOptions options, const Observer& observer = {});
 } // namespace undercrank

@@ -43,11 +43,12 @@ uc_request uc_default_request(void) {
     uc_request r{};
     r.abi_version=UC_ABI_VERSION;
     r.steps=36;
+    r.sparse_middle_tau=UC_AUTO_MIDDLE_TAU;
+    r.decode_audio=r.fast_sparse=r.sparse_summaries=1;
     r.video_shift=12;
     r.audio_shift=3;
     r.condition_time=.999f;
     r.reserve_bytes=1ull<<30;
-    r.max_device_blocks=50;
     return r;
 }
 uc_status uc_create(const uc_models* m,uc_session** session) {
@@ -56,7 +57,7 @@ uc_status uc_create(const uc_models* m,uc_session** session) {
         require(m && session && m->abi_version==UC_ABI_VERSION,"invalid session arguments or ABI");
         require(m->task==UC_FL2VA || m->task==UC_REF2VA,"invalid task");
         *session=new uc_session({path(m->tokenizer),path(m->text_encoder),path(m->transformer),
-                                 path(m->video_vae),path(m->audio_vae),Task(m->task),m->crisp_vae ? path(m->crisp_vae) : ""});
+                                 path(m->video_vae),m->audio_vae ? m->audio_vae : "",Task(m->task),m->crisp_vae ? path(m->crisp_vae) : ""});
     });
 }
 void uc_destroy(uc_session* session){delete session;}
@@ -70,29 +71,31 @@ float uc_sparse_tau(const uc_result* r) {return r ? r->data.stats.sparse_tau : 0
 const char* uc_sparse_reason(const uc_result* r) {return r ? r->data.stats.sparse_reason : nullptr;}
 int uc_sparse_updates(const uc_result* r) {return r ? r->data.stats.sparse_updates : 0;}
 double uc_sparse_retained_percent(const uc_result* r) {return r ? r->data.stats.sparse_retained_percent : 0;}
-static uc_status generate_impl(uc_session* session,const uc_request* r,int keep,float tau,int summaries,
-                               int start_step,bool fast_sparse,
-                               uc_progress progress,void* user,uc_result** out,
-                               float middle_tau=0,bool fp8_video_ffn=false) {
+uc_status uc_generate(uc_session* session,const uc_request* r,uc_progress progress,void* user,uc_result** out) {
     if (out) *out=nullptr;
     return boundary([&] {
         require(session && r && out && r->abi_version==UC_ABI_VERSION,"invalid generation arguments or ABI");
         require(r->prompt && (r->media || !r->media_count) && (r->adapters || !r->adapter_count),"missing input");
-        require(r->mode>=UC_REFERENCE && r->mode<=UC_EXPERIMENTAL && r->attention>=UC_DEFAULT_ATTENTION &&
-                r->attention<=UC_SAGE,"invalid mode or attention");
+        require(r->mode==UC_QUALITY || r->mode==UC_FAST,"mode is required and must be UC_QUALITY or UC_FAST");
+        require(r->attention>=UC_DEFAULT_ATTENTION && r->attention<=UC_SAGE,"invalid attention");
         Request request{r->prompt,r->frames,r->height,r->width,r->seed,{}};
         request.bf16_video=toggle(r->bf16_video);
-        request.fp8_video_ffn=fp8_video_ffn;
-        request.denoise.sparse_middle_tau=middle_tau;
+        for (int flag:{r->decode_audio,r->sparse_summaries,r->fast_sparse,r->integrated_turbo})
+            require(flag==0 || flag==1,"invalid boolean setting");
+        request.video_fusion=toggle(r->video_fusion);
+        request.video_attention=Attention(r->video_attention);
+        request.decode_audio=r->decode_audio;
+        request.fp8_video_ffn=toggle(r->fp8_video_ffn);
+        if (r->sparse_middle_tau!=UC_AUTO_MIDDLE_TAU)
+            request.denoise.sparse_middle_tau=r->sparse_middle_tau;
         request.reuse_conditions=toggle(r->reuse_conditions);
         request.keep_layers=toggle(r->keep_layers);
         auto& options=request.denoise;
-        require(keep>=0 && keep<=100 && (summaries==0 || summaries==1),"invalid sparse settings");
-        options.sparse_keep_percent=keep;
-        options.sparse_tau=tau;
-        options.sparse_summaries=summaries;
-        options.sparse_start_step=start_step;
-        options.fast_sparse=fast_sparse;
+        options.sparse_keep_percent=r->sparse_keep_percent;
+        options.sparse_tau=r->sparse_tau;
+        options.sparse_summaries=r->sparse_summaries;
+        options.sparse_start_step=r->sparse_start_step;
+        options.fast_sparse=r->fast_sparse;
         options.mode=Mode(r->mode);
         options.steps=r->steps;
         options.video_shift=r->video_shift;
@@ -108,7 +111,7 @@ static uc_status generate_impl(uc_session* session,const uc_request* r,int keep,
         options.integrated_turbo=r->integrated_turbo!=0;
         for (size_t i=0;i<r->adapter_count;++i) {
             auto& a=r->adapters[i];
-            require(a.kind==UC_ORDINARY || a.kind==UC_REF_TURBO_V11,"invalid adapter type");
+            require(a.kind==UC_ORDINARY || a.kind==UC_REF_TURBO_V11 || a.kind==UC_CONFIRMED_ORDINARY,"invalid adapter type");
             options.adapters.push_back({path(a.path),AdapterKind(a.kind),a.strength,a.alpha});
         }
         std::vector<MediaReference> refs;
@@ -133,57 +136,18 @@ static uc_status generate_impl(uc_session* session,const uc_request* r,int keep,
     });
 }
 float uc_sparse_middle_tau(const uc_result* r) {return r ? r->data.stats.sparse_middle_tau : 0;}
-uc_status uc_generate_tuned(uc_session* session,const uc_request* r,int keep,float tau,int summaries,
-                            int first,int automatic,float middle,int fp8,uc_progress progress,void* user,uc_result** out) {
-    if (!r || (fp8!=0 && fp8!=1) || (automatic!=0 && automatic!=1) ||
-        (first!=0 && first!=2 && first!=3) || !std::isfinite(tau) || tau<0 ||
-        ((keep || tau) && r->mode!=UC_EXPERIMENTAL) || (keep && tau) ||
-        !std::isfinite(middle) || middle<0 ||
-        (middle && (r->steps!=8 || !(tau>0 || (r->mode==UC_FAST && automatic))))) {
-        if(out) *out=nullptr;
-        return boundary([]{throw std::invalid_argument("invalid tuned generation options");});
-    }
-    return generate_impl(session,r,keep,tau,summaries,first,automatic,progress,user,out,middle,fp8);
-}
-uc_status uc_generate(uc_session* session,const uc_request* r,uc_progress progress,void* user,uc_result** out) {
-    return generate_impl(session,r,0,0,1,0,true,progress,user,out);
-}
-uc_status uc_generate_fast_from(uc_session* session,const uc_request* r,int start_step,
-                                uc_progress progress,void* user,uc_result** out) {
-    if (!r || r->mode!=UC_FAST || (start_step!=2 && start_step!=3)) {
-        if (out) *out=nullptr;
-        return boundary([]{throw std::invalid_argument("expected fast mode and start step 2 or 3");});
-    }
-    return generate_impl(session,r,0,0,1,start_step,true,progress,user,out);
-}
-uc_status uc_generate_sparse(uc_session* session,const uc_request* r,int keep,int summaries,
-                             uc_progress progress,void* user,uc_result** out) {
-    return generate_impl(session,r,keep,0,summaries,3,false,progress,user,out);
-}
-uc_status uc_generate_sparse_dynamic(uc_session* session,const uc_request* r,float tau,int summaries,
-                                     uc_progress progress,void* user,uc_result** out) {
-    return uc_generate_sparse_dynamic_from(session,r,tau,summaries,3,progress,user,out);
-}
-uc_status uc_generate_sparse_dynamic_from(uc_session* session,const uc_request* r,float tau,int summaries,
-                                          int start_step,uc_progress progress,void* user,uc_result** out) {
-    if (!std::isfinite(tau) || tau<=0 || (start_step!=2 && start_step!=3)) {
-        if(out) *out=nullptr;
-        return boundary([]{throw std::invalid_argument("expected positive finite tau and start step 2 or 3");});
-    }
-    return generate_impl(session,r,0,tau,summaries,start_step,false,progress,user,out);
-}
 const uint8_t* uc_rgb(const uc_result* r,size_t* bytes) {
     if (bytes) *bytes=r ? r->data.rgb.size() : 0;
     return r ? r->data.rgb.data() : nullptr;
 }
 const float* uc_pcm(const uc_result* r,size_t* values) {
     if (values) *values=r ? r->data.pcm.size() : 0;
-    return r ? r->data.pcm.data() : nullptr;
+    return r && !r->data.pcm.empty() ? r->data.pcm.data() : nullptr;
 }
 uc_stats uc_statistics(const uc_result* r) {
     if (!r) return {};
     auto& s=r->data.stats;
-    return {s.layers.resident,s.layers.streamed,s.layers.slots,s.uploaded_bytes,s.pinned_bytes,s.free_after_load,
+    return {s.layers.resident,s.layers.streamed,s.layers.slots,s.retained_blocks,s.uploaded_bytes,s.pinned_bytes,s.free_after_load,
             s.graph_launches,s.fp8_fc2,s.reused_conditions,s.reused_layers,uc_attention(s.attention)};
 }
 uc_execution_info uc_execution(const uc_result* r) {

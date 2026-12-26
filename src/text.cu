@@ -116,6 +116,18 @@ std::vector<float> encode_condition(const Checkpoint& ck,std::span<const int> to
     return detail::language(ck,tokens,vision,observe,false);
 }
 
+static std::size_t arena_bytes(const Checkpoint& ck) {
+    return std::size_t(width)*(ck.original_text()?2:1)*(2*q_dim+2*kv_dim+3*intermediate)+(1<<20);
+}
+
+std::size_t detail::language_bytes(const Checkpoint& ck,std::size_t tokens,bool prefetch) {
+    if (!tokens || tokens>8192) throw std::invalid_argument("expected 1..8192 text tokens");
+    const auto rows=std::max<std::size_t>(32,(tokens+15)/16*16);
+    const auto activations=rows*(2*width+q_dim+2*kv_dim+2*intermediate)*sizeof(BF);
+    const auto scratch=rows*intermediate+std::min<std::size_t>(rows,1024)*intermediate*sizeof(int);
+    return arena_bytes(ck)*(prefetch?2:1)+activations+scratch;
+}
+
 std::vector<float> detail::language(const Checkpoint& ck,std::span<const int> tokens,
                                     std::span<const VisionFeatures> vision,const TextObserver& observe,
                                     bool prefetch) {
@@ -164,7 +176,7 @@ std::vector<float> detail::language(const Checkpoint& ck,std::span<const int> to
     Matmul mm(s);
     mm.reserve(n,intermediate,intermediate,0);
     Layer layers[2];
-    layers[0].arena=Buffer<std::byte>(std::size_t(width)*(ck.original_text()?2:1)*(2*q_dim+2*kv_dim+3*intermediate)+(1<<20));
+    layers[0].arena=Buffer<std::byte>(arena_bytes(ck));
     Buffer<BF> x(n*width),work(padded*width),q(padded*q_dim),k(padded*kv_dim),v(padded*kv_dim);
     Buffer<BF> gate(padded*intermediate),up(padded*intermediate);
     check_cuda(cudaMemcpyAsync(x.data(),host.data(),x.bytes(),cudaMemcpyHostToDevice,s),"embeddings");

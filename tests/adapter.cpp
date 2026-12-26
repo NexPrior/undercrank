@@ -54,9 +54,9 @@ struct Sample {
         check(bool(file));
         std::filesystem::resize_file(path,8+n+bytes);
     }
-    void save(bool invalid=false) {
+    void save(bool invalid=false,std::string baked="",std::string title="synthetic TURBO") {
         nlohmann::json h;
-        h["__metadata__"]={{"alpha","1"},{"modelspec.title","synthetic TURBO"}};
+        h["__metadata__"]={{"alpha","1"},{"modelspec.title",title},{"lora_baked",baked}};
         std::vector<BF> data;
         auto matrix=[&](std::string name,int out,int in) {
             auto start=data.size();
@@ -92,15 +92,29 @@ int main() try {
     file.full_index(false);
     check(inspect_adapter(turbo).projections==312);
     reject([&]{inspect_adapter(a);});
+    check(inspect_adapter({a.path,AdapterKind::confirmed_ordinary}).projections==312);
     file.full_index(true);
     check(inspect_adapter(a).projections==312);
     reject([&]{inspect_adapter(turbo);});
+    for (auto flag:{"false","0"," OFF "}) {
+        file.save(false,flag,"non-turbo");
+        check(!has_baked_turbo(Checkpoint(file.path)));
+    }
+    for (auto flag:{"true","1","model_turbo_fusion.safetensors"}) {
+        file.save(false,flag,"");
+        check(has_baked_turbo(Checkpoint(file.path)));
+    }
+    file.save(false,"false"); reject([&]{has_baked_turbo(Checkpoint(file.path));});
+    file.save(false,"unknown",""); reject([&]{has_baked_turbo(Checkpoint(file.path));});
     file.save(true);
     reject([&]{inspect_adapter(a);});
     file.save();
     check(has_baked_turbo(Checkpoint(file.path)));
     check(inspect_adapter(a).projections==2);
     reject([&]{inspect_adapter(turbo);});
+    std::vector<Adapter> active{a,{file.path,AdapterKind::ordinary,0.f}};
+    remove_disabled(active);
+    check(active.size()==1 && active.front().strength==a.strength);
     Stream s;
     reject([&]{Adapters duplicate(std::array{turbo},true,3,s);});
     reject([&]{Adapters pair(std::array{a,a},false,3,s);});

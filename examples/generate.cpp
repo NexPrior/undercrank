@@ -20,7 +20,8 @@ int main(int argc, char** argv) try {
     request.width = 768;
     request.height = 448;
     request.seed = 42;
-    request.denoise.mode = uc::Mode::balanced;
+    request.denoise.mode = uc::Mode::quality;
+    request.denoise.attention = uc::Attention::native;
     auto result = session.run(request, [](uc::Stage stage, int step, int total) {
         if (stage == uc::Stage::denoise) std::cerr << step << '/' << total << '\n';
         return true;

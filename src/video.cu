@@ -236,6 +236,15 @@ struct WeightPipeline {
     }
 };
 
+int decoder_depth(const std::filesystem::path& directory) {
+    if (!std::filesystem::exists(directory/"config.json")) return 36;
+    auto config=nlohmann::json::parse(std::ifstream(directory/"config.json"));
+    int depth=config.value("decoder_num_layers",36);
+    if (depth!=36 && !(depth==12 && config.value("_class_name","")=="AutoencoderKLMiniMaxH3LightVAE"))
+        throw std::invalid_argument("unsupported H3 video decoder depth");
+    return depth;
+}
+
 template<class T> struct Decoder : Parameters {
     std::unique_ptr<WeightPipeline> pipeline;
     int h,w,n;
@@ -277,12 +286,7 @@ template<class T> struct Decoder : Parameters {
           wide((fp8?VideoFFN::padded(capacity*n):capacity*n)*2*Ff),
           temp(capacity*n*Ff),scores(low?0:heads*n*n),scratch(low?(workspace+sizeof(float)-1)/sizeof(float):0) {
         if (fp8) ffn=std::make_unique<VideoFFN>(capacity*n);
-        if (std::filesystem::exists(directory/"config.json")) {
-            auto config=nlohmann::json::parse(std::ifstream(directory/"config.json"));
-            depth=config.value("decoder_num_layers",36);
-            if (depth!=36 && !(depth==12 && config.value("_class_name","")=="AutoencoderKLMiniMaxH3LightVAE"))
-                throw std::invalid_argument("unsupported H3 video decoder depth");
-        }
+        depth=decoder_depth(directory);
     }
     void linear(const std::string& key,const T* x,T* y,int rows,int in,int out) {
         Shape shape{std::size_t(out),std::size_t(in)};
@@ -494,22 +498,40 @@ std::size_t detail::prefetch_decoder(const std::filesystem::path& directory) {
     return bytes;
 }
 
+// Estimate the decoder live set for session cache eviction only. Count
+// the selected FFN precision, paired tiles, and the SDPA workspace limit.
+std::size_t detail::video_decode_bytes(const std::filesystem::path& dir,VideoGrid g,
+                                       bool reduced,bool gpu_rgb,bool cudnn,bool fp8) {
+    TileGrid grid(g,{},std::size_t(g.frames)*g.height*g.width*24);
+    const auto depth=std::size_t(decoder_depth(dir));
+    const auto scalar=reduced ? sizeof(BF) : sizeof(float);
+    const std::size_t n=7*grid.h*grid.w+5;
+    const auto rows=n*(cudnn && grid.xs.size()>1 ? 2 : 1);
+    const auto padded=fp8 ? std::size_t(VideoFFN::padded(int(rows))) : rows;
+    const auto weights=depth*(4*W*W*scalar+3*W*Ff*(fp8?1:scalar)+
+                              (8*W+3*Ff)*sizeof(float))+(patch+24)*W*scalar;
+    const auto activations=(rows*(W+Ff)+padded*(W+2*Ff))*scalar;
+    const auto attention=cudnn ? (512ull<<20) : reduced ? 0 : heads*n*n*sizeof(float);
+    const auto staging=fp8 ? W*2*Ff*sizeof(BF)+padded*Ff : 0;
+    const auto workspace=gpu_rgb ? RgbWorkspace(g,grid).bytes : reduced ? Decoder<BF>::scratch_bytes : 0;
+    return weights+activations+attention+staging+workspace;
+}
+
 std::size_t detail::rgb_workspace_bytes(VideoGrid g,Tiles tiles) {
     return RgbWorkspace(g,TileGrid(g,tiles,std::size_t(g.frames)*g.height*g.width*24)).bytes;
 }
 
 bool detail::decode_rgb(const std::filesystem::path& directory,VideoGrid g,std::span<const float> z,
-                        Tiles tiles,std::vector<std::uint8_t>& result,bool use_sdpa,VideoDecodeStats* stats,bool parallel_weights,bool fp8_ffn) {
+                        Tiles tiles,std::vector<std::uint8_t>& result,bool dense,VideoDecodeStats* stats,
+                        bool parallel_weights,bool fp8_ffn) {
     TileGrid grid(g,tiles,z.size());
     const auto& xs=grid.xs;
     const auto& ys=grid.ys;
     const int h=grid.h,w=grid.w;
     const auto [pixels,elements,raw,history_bytes,saved,bytes]=RgbWorkspace(g,grid);
-    const bool dense=use_sdpa && h==16 && w==16 && xs.size()*ys.size()*grid.chunks>=64;
     const int capacity=dense && xs.size()>=2 ? 2 : 1;
     Decoder<BF> decoder(directory,h,w,bytes,capacity,fp8_ffn);
     if (parallel_weights) decoder.pipeline=std::make_unique<WeightPipeline>();
-    // Amortize first-use cuDNN setup across large fixed-shape requests.
     if (dense)
         decoder.sdpa=std::make_unique<DensePlan>(decoder.n,decoder.wide.data(),decoder.temp.data(),
                                                  decoder.stream,DensePlan::Layout::planar_video);

@@ -27,7 +27,7 @@ the last decoded frame on a single GeForce RTX 5090 with 32 GB of VRAM.
 
 **Hardware scope.** We tune and test on an RTX 5090 running CUDA 13.2
 under WSL2. Other CUDA GPUs may work with a [build for their architecture](docs/build.md#other-cuda-gpus).
-Some optimized kernels require the 5090's hardware configuration. Broad
+The sparse attention kernels require compute capability 12.0. Broad
 hardware compatibility is outside the scope of this project.
 
 ## Use the library
@@ -44,7 +44,8 @@ void render(undercrank::Session& session) {
     shot.width = 768;
     shot.height = 448;
     shot.frames = 124;
-    shot.denoise.mode = undercrank::Mode::balanced;
+    shot.denoise.mode = undercrank::Mode::quality;
+    shot.denoise.attention = undercrank::Attention::native;
 
     shot.seed = 42;
     auto first = session.run(shot);
@@ -78,8 +79,8 @@ The [Ref2VA example](examples/ref2va-int8.json) takes one reference image.
 Supply your own model files and review the [model terms](THIRD_PARTY.md).
 Paths resolve from the working directory. The sample uses a pruned INT8
 ConvRot transformer, INT8 Qwen3-VL, the original video and audio VAE
-directories, and a separate Ref Turbo v1.1 adapter. It starts in `balanced`
-mode and requests 124 frames (768 × 448, 24 fps).
+directories, and a separate Ref Turbo v1.1 adapter. It selects `quality`
+with native attention and requests 124 frames (768 × 448, 24 fps).
 
 ```sh
 cp examples/ref2va-int8.json build-release/request.json
@@ -110,34 +111,44 @@ The CLI also accepts `undercrank tokenize tokenizer.json "A blue cube"`.
 
 ## Execution modes
 
-| Mode | Default behavior |
-| --- | --- |
-| `reference` | Native dense attention and FP32 video decoding. Keeps the checkpoint's quantization. |
-| `balanced` | Dense attention with graph replay when the layers fit in VRAM and prefetch when streaming. Optional cuDNN. |
-| `fast` | SageAttention and BF16 video decoding. Eligible Ref Turbo requests use sparse video attention from step 2. |
-| `experimental` | Additional precision options and explicit sparse routing controls. |
+Choose a mode for every request. The CLI accepts `"mode": "quality"` or
+`"mode": "fast"`. The C and C++ APIs also require an explicit choice.
 
-Build with SageAttention for automatic attention in the last two modes.
-Approximate paths can change motion, composition and audio even with the same
-seed. For a dense comparison, keep the inputs and sampler settings fixed.
-See the [inference guide](docs/guide.md) for eligibility and overrides.
+| Mode | Denoiser | Standard video decoder |
+| --- | --- | --- |
+| `quality` | Dense cuDNN attention, checkpoint precision | FP32 |
+| `fast` | SageAttention with dynamic sparsity from step 2 | BF16 with cuDNN attention, FP8 feed-forward layers and GPU blending |
+
+To try Fast with the [accelerated build](docs/build.md#optional-accelerated-build),
+change `"mode"` to `"fast"` and remove `"attention": "native"` from the example.
+This lets Fast select SageAttention. Use a new output directory for the second run.
+
+Fast uses τ = 1.3 on sparse steps and τ = 1.5 on steps 4–7 for any
+schedule. Both modes use the supplied weights, adapters and sampler.
+The [inference guide](docs/guide.md#fast-schedule) covers overrides and hardware requirements.
+
+The standard build can run `quality` with an explicit `"attention": "native"`,
+as in the examples. Build with cuDNN for the default Quality backend and
+add SageAttention for Fast. Missing backends, unsupported sparse layouts
+and incompatible settings produce errors. Leave `max_device_blocks` unset
+to let the engine place as many layers as fit and schedule transfers for
+the rest. Set it to 50 to require full residency. See the
+[placement rules](docs/guide.md#memory-planning) for explicit limits.
 
 ## Performance on the tuning system
 
-One eight-step Ref2VA render produced **345 frames of 768 × 1344 video
-and stereo audio in 205.7 seconds** on a single RTX 5090. The clip runs
-for 14.375 seconds at 24 fps. All 50 main transformer layers stayed on the
-GPU throughout denoising.
+These earlier measurements cover a 345-frame Ref2VA render at 768 × 1344
+and 24 fps (14.375 seconds) on an RTX 5090. All 50 main transformer layers
+stayed on the GPU during denoising. The current revision has not been timed.
 
-| Configuration | Denoising | Video decode | Total |
+| Earlier configuration | Denoising | Video decode | Total |
 | --- | ---: | ---: | ---: |
-| `fast` | 159.3 s | 31.5 s | 205.7 s |
-| `fast` with [two optional approximations](docs/guide.md#fast-ref2va-turbo-preset) | 155.6 s | 24.6 s | 195.8 s |
+| Sparse from step 2, constant τ = 1.3, BF16 video FFN | 159.3 s | 31.5 s | 205.7 s |
+| Same with τ = 1.5 on steps 4–7 and FP8 video FFN | 155.6 s | 24.6 s | 195.8 s |
 
-Both runs used two reference images, the same seed, pruned Ref2VA INT8 ConvRot,
-INT8 Qwen3-VL, Ref Turbo v1.1, and the original VAEs. Both used SageAttention and cuDNN. The second run set
-`sparse_middle_tau` to `1.5` and `fp8_video_ffn` to `true`. These options can
-change the output.
+Both runs used eight steps, two reference images, the same seed, pruned
+Ref2VA INT8 ConvRot, INT8 Qwen3-VL, Ref Turbo v1.1, the original VAEs,
+SageAttention and cuDNN. The second configuration informed the Fast preset.
 
 Each figure is a single observation. Timing starts with session creation
 after the model files are cached in host RAM and ends when RGB and PCM are
@@ -147,8 +158,9 @@ See [timing and diagnostics](docs/output.md) to interpret CLI measurements.
 
 ## Project
 
-Undercrank is in development. The API and ABI may change before the first
-stable release. See [contributing](CONTRIBUTING.md) and [security](SECURITY.md).
+Upgrading from 0.1? Read the [migration notes](docs/build.md#upgrading-from-01)
+before rebuilding your application. Undercrank is in development. The API
+and ABI may change before the first stable release. See [contributing](CONTRIBUTING.md) and [security](SECURITY.md).
 
 ## License
 

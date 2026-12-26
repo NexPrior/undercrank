@@ -1,6 +1,5 @@
 #include "video_ffn.cuh"
 #include "linear.cuh"
-#include "qkv.cuh"
 #ifdef UC_SM120
 #include "int8_sm120.cuh"
 #endif
@@ -30,7 +29,7 @@ void Matmul::enable_int8_fusion() {
     cudaDeviceProp prop{};
     check_cuda(cudaGetDevice(&device),"device for INT8 fusion");
     check_cuda(cudaGetDeviceProperties(&prop,device),"INT8 fusion properties");
-    if (prop.major!=12 || prop.minor!=0 || prop.multiProcessorCount!=170 ||
+    if (prop.major!=12 || prop.minor!=0 ||
         prop.sharedMemPerBlockOptin<sm120::projection_bytes) return;
     check_cuda(cudaFuncSetAttribute(sm120::project_tile,cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     sm120::projection_bytes),"INT8 projection shared memory");
@@ -205,23 +204,8 @@ void fp8(Matmul& m, Matrix w, const BF* x, BF* y, int rows, int count,bool have_
     op.set(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,m.scales.data());
     Layout a(CUDA_R_8F_E4M3,w.in,w.out), b(CUDA_R_8F_E4M3,w.in,count), d(CUDA_R_16BF,w.out,count);
     float alpha=1.f, beta=0.f;
-    const cublasLtMatmulAlgo_t* algorithm=nullptr;
-    // Separate cached choices for the two measured H3 projection layouts.
-    if (have_max && count==32224 && w.in==D && w.out==3*A) {
-        if (!m.qkv_checked) {
-            m.qkv_selected=select_projection(m.lt,op.d,a.d,b.d,d.d,m.qkv_algo);
-            m.qkv_checked=true;
-        }
-        if (m.qkv_selected) algorithm=&m.qkv_algo;
-    } else if (have_max && count==32224 && w.in==D && w.out==2*F) {
-        if (!m.fc1_checked) {
-            m.fc1_selected=select_projection(m.lt,op.d,a.d,b.d,d.d,m.fc1_algo);
-            m.fc1_checked=true;
-        }
-        if (m.fc1_selected) algorithm=&m.fc1_algo;
-    }
     blas(cublasLtMatmul(m.lt,op.d,&alpha,w.weight,a.d,m.quantized.data(),b.d,&beta,
-                        y,d.d,y,d.d,algorithm,m.workspace.data(),m.workspace.bytes(),m.stream), "FP8 GEMM");
+                        y,d.d,y,d.d,nullptr,m.workspace.data(),m.workspace.bytes(),m.stream), "FP8 GEMM");
 }
 
 void int8(Matmul& m, Matrix w, const BF* x, BF* y, int rows, int count) {
@@ -232,17 +216,18 @@ void int8(Matmul& m, Matrix w, const BF* x, BF* y, int rows, int count) {
     // Use it for larger tiles without increasing the allocation. Rotation
     // and INT32 accumulation have disjoint lifetimes on the same stream.
     // A 1024-row H3 QKV tile keeps the INT32 result down to 84 MiB.
-    const bool long_qkv=rows>=96*1024 && rows<=128*1024 && w.in==D && w.out==3*A;
-    int preferred=long_qkv ? int_tile : w.out<=D ? 2048 : max_int8_tile;
+    const bool qkv=w.in==D && w.out==3*A;
+    int preferred=qkv ? int_tile : w.out<=D ? 2048 : max_int8_tile;
 #ifdef UC_SM120
     // Tensor maps are passed by value into each graph node. Rebuild them
     // per projection because the current layer may be in a streaming slot.
     CUtensorMap inputs{},weights{};
     const bool fused=m.int8_fusion && rotate && w.in==D && (w.out==3*A || w.out==2*F) &&
         rows>=sm120::projection_rows && m.quantized.bytes()>=
-            std::size_t(sm120::projection_rows)*(D+sizeof(int)*w.out) &&
-        sm120::encode(inputs,m.quantized.data(),D,sm120::projection_rows,64) &&
-        sm120::encode(weights,static_cast<const std::int8_t*>(w.weight),D,w.out,64);
+            std::size_t(sm120::projection_rows)*(D+sizeof(int)*w.out);
+    if (fused && (!sm120::encode(inputs,m.quantized.data(),D,sm120::projection_rows,64) ||
+                  !sm120::encode(weights,static_cast<const std::int8_t*>(w.weight),D,w.out,64)))
+        throw std::runtime_error("cannot encode INT8 projection tensor maps");
     if (fused) preferred=sm120::projection_rows;
 #endif
     const std::size_t prefix=std::size_t(preferred)*w.in;
@@ -357,16 +342,13 @@ static void biased(Matmul& m,const Scalar* w,const Scalar* bias,const Scalar* x,
     op.set(CUBLASLT_MATMUL_DESC_BIAS_POINTER,bias);
     Layout a(type,in,out),b(type,in,rows),d(type,out,rows);
     const float alpha=1,beta=0;
-    if (plan && type==CUDA_R_16BF && rows==1797 && in==2048 && out==16384) {
-        if (!plan->checked) {
-            plan->selected=select_projection(m.lt,op.d,a.d,b.d,d.d,plan->algo,Projection::video_fc1);
-            plan->checked=true;
-        }
-        if (plan->selected) {
-            blas(cublasLtMatmul(m.lt,op.d,&alpha,w,a.d,x,b.d,&beta,y,d.d,y,d.d,&plan->algo,
-                                m.workspace.data(),m.workspace.bytes(),m.stream),"video FC1");
-            return;
-        }
+    // Cache the heuristic for the current tile batch. A tail batch can
+    // have a different row count and needs its own selection.
+    if (type!=CUDA_R_16BF || in!=2048 || out!=16384) plan=nullptr;
+    if (plan && plan->rows==rows) {
+        blas(cublasLtMatmul(m.lt,op.d,&alpha,w,a.d,x,b.d,&beta,y,d.d,y,d.d,&plan->algo,
+                            m.workspace.data(),m.workspace.bytes(),m.stream),"video FC1");
+        return;
     }
     // The workspace bound affects split-K selection and the reduction order.
     const std::size_t bytes=m.workspace.bytes();
@@ -381,7 +363,10 @@ static void biased(Matmul& m,const Scalar* w,const Scalar* bias,const Scalar* x,
     cublasLtMatmulHeuristicResult_t result{};
     int count=0;
     blas(cublasLtMatmulAlgoGetHeuristic(m.lt,op.d,a.d,b.d,d.d,d.d,pref,1,&result,&count),"addmm algorithm");
-    blas(cublasLtMatmul(m.lt,op.d,&alpha,w,a.d,x,b.d,&beta,y,d.d,y,d.d,count ? &result.algo : nullptr,
+    if (!count || result.state!=CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("cuBLASLt found no supported biased projection");
+    if (plan) { plan->rows=rows; plan->algo=result.algo; }
+    blas(cublasLtMatmul(m.lt,op.d,&alpha,w,a.d,x,b.d,&beta,y,d.d,y,d.d,&result.algo,
                         m.workspace.data(),bytes,m.stream),"biased projection");
 }
 

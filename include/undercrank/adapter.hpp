@@ -2,7 +2,7 @@
 #include "weights.hpp"
 
 namespace undercrank {
-enum class AdapterKind { ordinary, ref_turbo_v11 };
+enum class AdapterKind { ordinary, ref_turbo_v11, confirmed_ordinary };
 struct Adapter {
     std::filesystem::path path;
     AdapterKind kind=AdapterKind::ordinary;

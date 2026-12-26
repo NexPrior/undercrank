@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cmath>
 #include <cctype>
+#include <sstream>
 
 namespace undercrank {
 namespace {
@@ -21,8 +22,8 @@ void require(bool ok,const std::string& reason) {
 template<class Visit>
 AdapterInfo walk(const Adapter& a,const Checkpoint& file,Visit visit) {
     bool turbo=a.kind==AdapterKind::ref_turbo_v11;
-    require(turbo || a.kind==AdapterKind::ordinary,"unsupported adapter type");
-    require(std::isfinite(a.strength) && a.strength!=0 && std::isfinite(a.alpha) && a.alpha>=0,"bad strength or alpha");
+    require(turbo || a.kind==AdapterKind::ordinary || a.kind==AdapterKind::confirmed_ordinary,"unsupported adapter type");
+    require(std::isfinite(a.strength) && std::isfinite(a.alpha) && a.alpha>=0,"bad strength or alpha");
     auto meta=[&](std::string key) {
         auto i=file.metadata().find(key);
         return i==file.metadata().end() ? std::string{} : i->second;
@@ -70,8 +71,8 @@ AdapterInfo walk(const Adapter& a,const Checkpoint& file,Visit visit) {
         require(!turbo || found,"missing "+key);
     }
     require(info.projections && file.tensors().size()==std::size_t(2*info.projections),"unexpected or missing keys");
-    require(turbo || !distill_layout || info.projections!=312,
-            "declare full rank-128 alpha-8 adapter as ref_turbo_v11");
+    require(a.kind!=AdapterKind::ordinary || !distill_layout || info.projections!=312,
+            "ambiguous 312-projection rank-128 alpha-8 layout: choose ref_turbo_v11 or confirmed_ordinary");
     return info;
 }
 } // namespace
@@ -81,25 +82,50 @@ AdapterInfo inspect_adapter(const Adapter& a) {
 }
 
 bool has_baked_turbo(const Checkpoint& model) {
+    bool positive=false,negative=false,unknown=false;
     for (auto& [key,value]:model.metadata()) {
-        if (key=="lora_baked" && !value.empty()) return true;
-        if (key=="modelspec.title" || key=="variant") {
-            auto name=value;
-            for (char& c:name) c=char(std::tolower(static_cast<unsigned char>(c)));
-            if (name.find("turbo")!=std::string::npos) return true;
+        if (key!="lora_baked" && key!="modelspec.title" && key!="variant") continue;
+        auto name=value;
+        for (char& c:name) {
+            c=char(std::tolower(static_cast<unsigned char>(c)));
+            if (!std::isalnum(static_cast<unsigned char>(c))) c=' ';
+        }
+        std::string previous;
+        std::istringstream words(name);
+        bool turbo=false;
+        for (std::string word;words>>word;previous=word) {
+            if ((word=="turbo" || word.starts_with("turbofusion") || word.starts_with("turbo8")) &&
+                previous!="non" && previous!="no" && previous!="not") turbo=true;
+        }
+        positive|=turbo;
+        if (key=="lora_baked" && !turbo) {
+            auto first=value.find_first_not_of(" \t\r\n");
+            if (first==std::string::npos) continue;
+            auto flag=name.substr(first,value.find_last_not_of(" \t\r\n")-first+1);
+            if (flag=="0" || flag=="false" || flag=="no" || flag=="off" || flag=="none") negative=true;
+            else if (flag=="1" || flag=="true" || flag=="yes" || flag=="on") positive=true;
+            else unknown=true;
         }
     }
-    return false;
+    require(!(negative && positive),"conflicting Turbo metadata");
+    require(!unknown || positive,"unrecognized lora_baked metadata");
+    return positive;
 }
 
 namespace detail {
+void remove_disabled(std::vector<Adapter>& adapters) {
+    std::erase_if(adapters,[](const Adapter& a) {
+        if (a.strength!=0) return false;
+        inspect_adapter(a);
+        return true;
+    });
+}
 void validate_adapter(const Adapter& a,const Checkpoint& file) {
     walk(a,file,[](auto&&...){});
 }
 Adapters::Adapters(std::span<const Adapter> files,bool baked,int rows,cudaStream_t stream,
                    std::span<const std::unique_ptr<Checkpoint>> prepared) {
     require(prepared.empty() || prepared.size()==files.size(),"prepared adapter count mismatch");
-    single_turbo=files.size()==1 && files.front().kind==AdapterKind::ref_turbo_v11;
     std::size_t max_rank=0;
     for (std::size_t j=0;j<files.size();++j) {
         const auto& a=files[j];
@@ -142,7 +168,7 @@ Adapters::Adapters(std::span<const Adapter> files,bool baked,int rows,cudaStream
 bool turbo_swiglu(const Matmul& m,const Delta& d,const BF* reduced,const BF* wide,BF* out,int rows) {
 #ifdef UC_SM120
     if (m.int8_fusion && d.rank==128 && d.width==2*F && d.input==D &&
-        d.offset==0 && d.scale==0.0625f && rows>0 && rows<=32768) {
+        d.offset==0 && rows>0 && rows<=65535*64) {
         sm120::turbo_swiglu<<<dim3(F/32,(rows+63)/64),128,0,m.stream>>>(
             reduced,d.up.data(),wide,out,rows,d.scale);
         check_cuda(cudaGetLastError(),"Turbo FC1 expansion and SwiGLU");

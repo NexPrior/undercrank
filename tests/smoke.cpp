@@ -16,8 +16,9 @@ int main(int argc,char** argv) try {
     std::vector<float> sound;
     std::vector<MediaReference> refs;
     bool cache=argc==7 && std::string(argv[6])=="cache";
-    if (cache) r.denoise.mode=Mode::balanced;
-    else if (argc==7 && (std::string(argv[6])=="refs" || std::string(argv[6])=="turbo")) {
+    r.denoise.mode=Mode::quality;
+    r.denoise.attention=Attention::native;
+    if (argc==7 && (std::string(argv[6])=="refs" || std::string(argv[6])=="turbo")) {
         m.task=Task::ref2va;
         first.resize(256*256*3);
         last.resize(22*64*64*3);
@@ -29,7 +30,7 @@ int main(int argc,char** argv) try {
               {ReferenceKind::audio,0,0,0,{},sound},
               {ReferenceKind::video,22,64,64,last}};
         r.references=refs;
-    } else if (argc==7) {
+    } else if (argc==7 && !cache) {
         std::string mode(argv[6]);
         if (mode!="first" && mode!="last" && mode!="both") throw std::invalid_argument("bad anchor type");
         r.height=r.width=256;

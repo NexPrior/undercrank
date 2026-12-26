@@ -59,7 +59,6 @@ __global__ void reference_peak(const BF* x,int n,float* peak) {
 void verify_projection(Stream& s,int width) {
     constexpr int rows=32209, padded=32224;
     Matmul mm(s);
-    const bool& checked=width==3*A ? mm.qkv_checked : mm.fc1_checked;
     mm.reserve(rows,D,width,0);
     Buffer<BF> input(rows*D),ref(padded*width),got(ref.size());
     Buffer<unsigned char> weights(D*width);
@@ -74,7 +73,6 @@ void verify_projection(Stream& s,int width) {
         check_cuda(cudaGetLastError(),"projection input");
         // The default path computes the same maximum needed by the fused call.
         project(mm,w,input.data(),ref.data(),rows,false);
-        if (seed==1 && checked) throw std::runtime_error("unexpected tuning");
         graph.run(s,[&]{project(mm,w,input.data(),got.data(),rows,true);});
         check_cuda(cudaMemsetAsync(mismatch.data(),0,sizeof(int),s),"reset mismatch");
         compare<<<4096,256,0,s>>>(reinterpret_cast<const unsigned char*>(ref.data()),
@@ -82,9 +80,9 @@ void verify_projection(Stream& s,int width) {
         int bad;
         check_cuda(cudaMemcpyAsync(&bad,mismatch.data(),sizeof(int),cudaMemcpyDeviceToHost,s),"projection flags");
         s.sync();
-        if (bad || !checked) throw std::runtime_error("projection graph mismatch");
+        if (bad) throw std::runtime_error("projection graph mismatch");
     }
-    std::cout<<"width="<<width<<" tuned="<<(width==3*A ? mm.qkv_selected : mm.fc1_selected)<<" identical_bytes="<<ref.bytes()<<" graph_replays=2\n";
+    std::cout<<"width="<<width<<" identical_bytes="<<ref.bytes()<<" graph_replays=2\n";
 }
 
 __global__ void video_data(BF* buffer,int n,unsigned seed) {
@@ -136,7 +134,7 @@ __global__ void reference_swiglu(const BF* x,BF* result,int n) {
         result[i]=BF(a/(1.f+expf(-a)))*x[j+F];
     }
 }
-void verify_turbo(Stream& s) {
+void verify_turbo(Stream& s,float scale) {
     Matmul mm(s);
     mm.enable_int8_fusion();
     if (!mm.int8_fusion) return;
@@ -145,8 +143,10 @@ void verify_turbo(Stream& s) {
     Buffer<BF> reduced(rows*128),wide(rows*2*F),expect(rows*F),got(rows*F);
     Buffer<int> error(1);
     auto launch=[&] {return turbo_swiglu(mm,d,reduced.data(),wide.data(),got.data(),rows);};
-    if (launch()) throw std::runtime_error("unexpected Turbo scale");
-    d.scale=0.0625f;
+    d.rank=64;
+    if (launch()) throw std::runtime_error("unexpected Turbo rank");
+    d.rank=128;
+    d.scale=scale;
     Graph g;
     for (unsigned seed:{11u,93u}) {
         auto fill=[&](Buffer<BF>& b,unsigned k) {
@@ -228,9 +228,9 @@ void verify_video_projection(Stream& s) {
         int bad;
         check_cuda(cudaMemcpyAsync(&bad,mismatch.data(),sizeof(int),cudaMemcpyDeviceToHost,s),"video flags");
         s.sync();
-        if (bad || !plan.checked) throw std::runtime_error("video FC1 mismatch");
+        if (bad || plan.rows!=rows) throw std::runtime_error("video FC1 mismatch");
     }
-    std::cout<<"video_fc1="<<plan.selected<<" identical_bytes="<<ref.bytes()<<'\n';
+    std::cout<<"video_fc1_rows="<<plan.rows<<" identical_bytes="<<ref.bytes()<<'\n';
 }
 
 void verify_controls(Stream& s) {
@@ -305,7 +305,7 @@ void verify(Stream& s,int n,bool compact=false) {
     s.sync();
     for (int i=0;i<slot;++i)
         if (flags[i]) throw std::runtime_error(std::to_string(n)+" rows mismatch in "+names[i]);
-    if (n==32209 || n==108106) {
+    if ((n>=1024 && compact) || n==32209) {
         // Reuse one captured graph with different inputs. The reference plan
         // has separate storage and always uses the original implementation.
         Graph graph;
@@ -337,11 +337,11 @@ void verify(Stream& s,int n,bool compact=false) {
             if (test.use_tma && flags[1]) throw std::runtime_error("graph peak mismatch");
             if (flags[0]) throw std::runtime_error("graph output mismatch");
         }
-        if (test.use_tma && n==32209 && compact) {
+        if (test.use_tma && n>=4097 && n<=33000 && compact) {
             for (int scenario:{100,20,41,0,-1,-2}) {
                 bool dynamic=scenario<=0;
                 bool boundary=scenario==-2;
-                test.enable_sparse(boundary ? 32000 : 2017,dynamic ? 0 : scenario,
+                test.enable_sparse(boundary ? (n/128-1)*128 : 2017,dynamic ? 0 : scenario,
                                    scenario!=-1,dynamic ? .9f : 0.f,s);
                 test.sparse_active=true;
                 Graph routed;
@@ -383,11 +383,11 @@ void verify(Stream& s,int n,bool compact=false) {
 int main() try {
     Stream s;
     verify_controls(s);
-    for (int n:{127,128,129,4097,32209,98304,108106}) verify(s,n,true);
+    for (int n:{127,128,129,4097,13530,32208,32209,32210,65537,98304,108106}) verify(s,n,true);
     verify_projection(s,3*A);
     verify_projection(s,2*F);
     verify_int8_qkv(s);
-    verify_turbo(s);
+    for (float scale:{0.0625f,0.125f,-0.0375f}) verify_turbo(s,scale);
     verify_fused_int8(s,3*A);
     verify_fused_int8(s,2*F);
     verify_video_projection(s);

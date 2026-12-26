@@ -77,12 +77,14 @@ int generate_command(const char* input,const char* output) {
     Json obj=Json::parse(file);
     fields(obj,{"models","prompt","frames","height","width","seed","steps","video_shift","audio_shift",
         "sparse_keep_percent","sparse_tau","sparse_middle_tau","fp8_video_ffn","sparse_summaries","sparse_start_step","fast_sparse",
-        "condition_time","mode","attention","fusion","graphs","prefetch","fp8_fc2","bf16_video","reserve_bytes",
+        "condition_time","mode","attention","video_attention","video_fusion","decode_audio","fusion","graphs","prefetch","fp8_fc2","bf16_video","reserve_bytes",
         "max_device_blocks","media","adapters","integrated_turbo"});
+    if (!obj.contains("mode") || (obj.at("mode")!="quality" && obj.at("mode")!="fast"))
+        throw std::invalid_argument("mode is required and must be quality or fast");
     auto& paths=obj.at("models");
     fields(paths,{"tokenizer","text_encoder","transformer","video_vae","audio_vae","task","crisp_vae"});
     uc_models models{UC_ABI_VERSION,string(paths,"tokenizer"),string(paths,"text_encoder"),string(paths,"transformer"),
-                     string(paths,"video_vae"),string(paths,"audio_vae"),option(paths,"task",UC_FL2VA,{"fl2va","ref2va"}),
+                     string(paths,"video_vae"),paths.contains("audio_vae") ? string(paths,"audio_vae") : nullptr,option(paths,"task",UC_FL2VA,{"fl2va","ref2va"}),
                      paths.contains("crisp_vae") ? string(paths,"crisp_vae") : nullptr};
     auto r=uc_default_request();
     r.prompt=string(obj,"prompt");
@@ -95,10 +97,11 @@ int generate_command(const char* input,const char* output) {
     r.video_shift=obj.value("video_shift",r.video_shift);
     r.audio_shift=obj.value("audio_shift",r.audio_shift);
     r.condition_time=obj.value("condition_time",r.condition_time);
-    r.mode=option(obj,"mode",UC_REFERENCE,{"reference","balanced","fast","experimental"});
+    r.mode=obj.at("mode")=="quality" ? UC_QUALITY : UC_FAST;
     r.attention=option(obj,"attention",UC_DEFAULT_ATTENTION,{"auto","native","cudnn","sage"});
     auto toggle=[&](const char* key) {return option(obj,key,UC_AUTO,{"auto","off","on"});};
     r.fusion=toggle("fusion");
+    r.video_fusion=toggle("video_fusion");
     r.graphs=toggle("graphs");
     r.prefetch=toggle("prefetch");
     r.fp8_fc2=toggle("fp8_fc2");
@@ -117,7 +120,7 @@ int generate_command(const char* input,const char* output) {
     }
     for (auto& item:obj.at("adapters")) {
         fields(item,{"path","kind","strength","alpha"});
-        adapters.push_back({string(item,"path"),option(item,"kind",UC_ORDINARY,{"ordinary","ref_turbo_v11"}),
+        adapters.push_back({string(item,"path"),option(item,"kind",UC_ORDINARY,{"ordinary","ref_turbo_v11","confirmed_ordinary"}),
                             item.value("strength",1.f),item.value("alpha",0.f)});
     }
     for (auto& item:obj.at("media")) {
@@ -126,7 +129,7 @@ int generate_command(const char* input,const char* output) {
         uc_media m{};
         m.kind=option(item,"kind",UC_IMAGE,{"first","last","image","video","audio"});
         if (m.kind!=UC_AUDIO) {
-            m.frames=item.contains("frames") ? int(integer(item,"frames",r.frames)) : 1;
+            m.frames=item.contains("frames") ? int(integer(item,"frames",2450)) : 1;
             m.width=item.contains("width") ? int(integer(item,"width",8192)) : r.width;
             m.height=item.contains("height") ? int(integer(item,"height",8192)) : r.height;
             auto& data=pictures.emplace_back(read<uint8_t>(string(item,"rgb"),std::size_t(m.frames)*m.height*m.width*3,true));
@@ -150,37 +153,25 @@ int generate_command(const char* input,const char* output) {
     std::unique_ptr<uc_session,decltype(&uc_destroy)> owner(handle,uc_destroy);
     uc_result* result=nullptr;
     std::signal(SIGINT,interrupt);
-    int keep=obj.contains("sparse_keep_percent") ? integer(obj,"sparse_keep_percent",100) : 0;
-    if (obj.contains("sparse_tau") && !obj.at("sparse_tau").is_number())
-        throw std::invalid_argument("sparse_tau must be numeric");
-    double requested=obj.value("sparse_tau",0.);
-    float tau=static_cast<float>(requested);
-    if (!std::isfinite(tau) || requested<0 || (requested>0 && (!tau || keep)))
-        throw std::invalid_argument("choose a positive finite sparse_tau or sparse_keep_percent");
-    bool summaries=obj.value("sparse_summaries",true);
-    int first=obj.contains("sparse_start_step") ? int(integer(obj,"sparse_start_step",3)) : 3;
-    bool automatic=obj.value("fast_sparse",true);
-    if (obj.contains("sparse_start_step") && (first<2 || (!tau && !(r.mode==UC_FAST && automatic))))
-        throw std::invalid_argument("sparse_start_step requires fast sparse attention or a positive sparse_tau and step 2 or 3");
-    if ((tau || keep) && r.mode!=UC_EXPERIMENTAL)
-        throw std::invalid_argument("explicit sparse settings require experimental mode");
-    if (r.mode==UC_FAST && automatic && !summaries)
-        throw std::invalid_argument("fast sparse attention requires summaries");
-    uc_status status;
-    const bool video_fp8=obj.value("fp8_video_ffn",false);
-    if (obj.contains("sparse_middle_tau") && !obj.at("sparse_middle_tau").is_number())
-        throw std::invalid_argument("sparse_middle_tau must be numeric");
-    const double value=obj.value("sparse_middle_tau",0.);
-    const float middle=static_cast<float>(value);
-    if (value!=0 && (!std::isfinite(middle) || middle<=0))
-        throw std::invalid_argument("sparse_middle_tau must be positive or zero");
-    if (middle || video_fp8)
-        status=uc_generate_tuned(handle,&r,keep,tau,summaries,obj.contains("sparse_start_step")?first:0,
-                                 automatic,middle,video_fp8,report,&begin,&result);
-    else if (tau>0) status=uc_generate_sparse_dynamic_from(handle,&r,tau,summaries,first,report,&begin,&result);
-    else if (obj.contains("sparse_start_step")) status=uc_generate_fast_from(handle,&r,first,report,&begin,&result);
-    else if (keep || !automatic) status=uc_generate_sparse(handle,&r,keep,summaries,report,&begin,&result);
-    else status=uc_generate(handle,&r,report,&begin,&result);
+    auto threshold=[&](const char* key) {
+        if (obj.contains(key) && !obj.at(key).is_number())
+            throw std::invalid_argument(std::string(key)+" must be numeric");
+        double value=obj.value(key,0.);
+        float tau=static_cast<float>(value);
+        if (value!=0 && (!std::isfinite(tau) || tau<=0))
+            throw std::invalid_argument(std::string(key)+" must be positive or zero");
+        return tau;
+    };
+    r.sparse_tau=threshold("sparse_tau");
+    if (obj.contains("sparse_middle_tau")) r.sparse_middle_tau=threshold("sparse_middle_tau");
+    if (obj.contains("sparse_keep_percent")) r.sparse_keep_percent=integer(obj,"sparse_keep_percent",100);
+    if (obj.contains("sparse_start_step")) r.sparse_start_step=integer(obj,"sparse_start_step",4096);
+    r.sparse_summaries=obj.value("sparse_summaries",true);
+    r.fast_sparse=obj.value("fast_sparse",true);
+    if (obj.contains("fp8_video_ffn")) r.fp8_video_ffn=obj.at("fp8_video_ffn").get<bool>() ? UC_ON : UC_OFF;
+    r.decode_audio=obj.value("decode_audio",true);
+    r.video_attention=option(obj,"video_attention",UC_DEFAULT_ATTENTION,{"auto","native","cudnn"});
+    auto status=uc_generate(handle,&r,report,&begin,&result);
     if (status==UC_CANCELLED) return 130;
     if (status!=UC_OK) throw std::runtime_error(uc_last_error());
     std::unique_ptr<uc_result,decltype(&uc_release)> data(result,uc_release);
@@ -194,14 +185,16 @@ int generate_command(const char* input,const char* output) {
     auto pcm=uc_pcm(result,&values);
     if (!fs::create_directory(directory)) throw std::runtime_error("cannot create output directory");
     write(directory/"video.rgb",rgb,bytes);
-    write(directory/"audio.f32le",pcm,values*sizeof(float));
+    if (r.decode_audio) write(directory/"audio.f32le",pcm,values*sizeof(float));
     Json info={{"frames",r.frames},{"height",r.height},{"width",r.width},{"fps",24},{"sample_rate",32000},
-               {"samples_per_channel",values/2},{"steps",r.steps},{"seed",r.seed},{"mode",obj.value("mode","reference")},
-               {"sparse_keep_percent",keep},{"sparse_summaries",summaries},{"sparse_updates",uc_sparse_updates(result)},
+               {"samples_per_channel",values/2},{"steps",r.steps},{"seed",r.seed},{"mode",obj.at("mode")},
+               {"sparse_keep_percent",r.sparse_keep_percent},{"sparse_summaries",bool(r.sparse_summaries)},{"sparse_updates",uc_sparse_updates(result)},
                {"sparse_tau",uc_sparse_tau(result)},{"sparse_retained_percent",uc_sparse_retained_percent(result)},
                {"sparse_reason",uc_sparse_reason(result)},{"sparse_middle_tau",uc_sparse_middle_tau(result)},
-               {"fp8_video_ffn",video_fp8},
+               {"decode_audio",bool(r.decode_audio)},{"fp8_video_ffn",std::string_view(execution.video_reason)=="fp8_ffn"},
                {"sparse_start_step",uc_sparse_updates(result) ? r.steps-uc_sparse_updates(result)+1 : 0},
+               {"max_device_blocks",r.max_device_blocks},{"reserve_bytes",r.reserve_bytes},
+               {"retained_blocks",stats.retained_blocks},{"device_blocks",stats.resident+stats.slots},{"slots",stats.slots},
                {"resident",stats.resident},{"streamed",stats.streamed},{"graph_launches",stats.graph_launches},
                {"text_prefetch",bool(conditioning.text_prefetch)},
                {"parallel_reference",bool(conditioning.parallel_reference)},

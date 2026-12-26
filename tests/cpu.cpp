@@ -106,51 +106,141 @@ void check_int8() {
 
 int main() try {
     {
-        DenoiseOptions o;
-        auto select=[&]{return detail::routing(o,true,true,true,false,true);};
-        o.steps=8; o.video_shift=6;
-        o.adapters.push_back({"turbo",AdapterKind::ref_turbo_v11});
-        for (auto mode:{Mode::reference, Mode::balanced, Mode::experimental}) {
-            o.mode=mode;
-            expect(!select().active());
+        Request r{};
+        r.frames=22; r.width=r.height=128;
+        for (Mode m:{Mode{},Mode(3)}) {
+            r.denoise.mode=m;
+            try {
+                generate(Models{},r,[](Stage,int,int)->bool {throw std::logic_error("unexpected progress");});
+                throw std::runtime_error("missing or unknown mode accepted");
+            } catch (const std::invalid_argument& e) {
+                expect(std::string_view(e.what()).find("mode")!=std::string_view::npos);
+            }
         }
-        o.mode=Mode::fast;
-        expect(select().tau==1.3f && select().keep==0 && o.first_sparse_step()==2);
-        for (int i=1;i<=8;++i) expect(!o.middle_sparse_step(i));
-        o.sparse_middle_tau=1.5f;
-        expect(select().tau==1.3f);
-        for (int i=1;i<=8;++i) expect(o.middle_sparse_step(i)==(i>=4 && i<=7));
-        o.steps=7; reject(select); o.steps=8;
+        for (auto mode:{Mode::quality,Mode::fast}) {
+            r.denoise.mode=mode;
+            for (auto setting:{Toggle::automatic,Toggle::off,Toggle::on}) {
+                r.bf16_video=setting;
+                bool reduced=setting==Toggle::on || (setting==Toggle::automatic &&
+                             mode==Mode::fast);
+                if (mode==Mode::fast && setting==Toggle::off) {
+                    reject([&]{detail::decoder_options(r,false);});
+                    reject([&]{detail::decoder_options(r,true);});
+                    continue;
+                }
+                auto standard=detail::decoder_options(r,false);
+                expect(standard.cudnn==(mode==Mode::fast));
+                expect(standard.reduced==reduced && standard.gpu_rgb==reduced);
+                expect(standard.fp8_ffn==(reduced && mode==Mode::fast));
+                if (setting==Toggle::off) reject([&]{detail::decoder_options(r,true);});
+                else {
+                    auto crisp=detail::decoder_options(r,true);
+                    expect(crisp.reduced && !crisp.gpu_rgb && crisp.fp8_ffn==(mode==Mode::fast));
+                }
+            }
+        }
+        r.bf16_video=Toggle::automatic;
+        r.denoise.mode=Mode::fast;
+        r.fp8_video_ffn=Toggle::off;
+        expect(!detail::decoder_options(r,false).fp8_ffn);
+        r.fp8_video_ffn=Toggle::automatic;
+        r.video_fusion=Toggle::off;
+        reject([&]{detail::decoder_options(r,false);});
+        r.video_fusion=Toggle::automatic;
+        r.denoise.mode=Mode::quality;
+        r.fp8_video_ffn=Toggle::on;
+        expect(detail::decoder_options(r,false).gpu_rgb && detail::decoder_options(r,true).reduced);
+        r.video_fusion=Toggle::off;
+        reject([&]{detail::decoder_options(r,false);});
+        r.video_fusion=Toggle::on;
+        expect(detail::decoder_options(r,false).gpu_rgb);
+        r.video_fusion=Toggle::automatic;
+        r.fp8_video_ffn=Toggle::off;
+        r.video_attention=Attention::cudnn;
+        r.video_fusion=Toggle::off;
+        reject([&]{detail::decoder_options(r,true);});
+        reject([&]{detail::decoder_options(r,false);});
+        r.video_fusion=Toggle::automatic;
+        expect(detail::decoder_options(r,false).gpu_rgb);
+        r.video_attention=Attention::sage;
+        reject([&]{detail::decoder_options(r,false);});
+    }
+    {
+        DenoiseOptions o;
+        auto select=[&]{return detail::routing(o,true,true,false,true);};
+        auto check_schedule=[&] {
+            for (auto steps:{1,2,3,4,6,8,12,36}) {
+                o.steps=steps;
+                o.mode=Mode::quality;
+                expect(!select().active() && select().middle_tau==0);
+                expect(detail::denoiser_attention(o)==Attention::cudnn);
+                o.mode=Mode::fast;
+                expect(detail::denoiser_attention(o)==Attention::sage);
+                const auto route=select();
+                expect(route.active()==(steps>=2) && o.first_sparse_step()==2);
+                expect(route.tau==(steps>=2 ? 1.3f : 0.f) && route.keep==0);
+                expect(route.middle_tau==(steps>=4 ? 1.5f : 0.f));
+                for (int i=1;i<=steps;++i) expect(route.middle_step(i)==(i>=4 && i<=7));
+            }
+        };
+        check_schedule();
+        o.video_shift=6;
+        o.adapters.push_back({"turbo",AdapterKind::ref_turbo_v11});
+        check_schedule();
+        o.audio_shift=4; o.condition_time=.8f;
+        o.adapters[0].strength=.5f;
+        o.adapters.push_back({"style",AdapterKind::ordinary});
+        check_schedule();
+        o.adapters.erase(o.adapters.begin());
+        o.integrated_turbo=true;
+        check_schedule();
+        o.steps=1; o.sparse_tau=1.2f;
+        reject([&]{detail::denoiser_attention(o);});
+        o.sparse_start_step=1;
+        expect(select().tau==1.2f);
+        o.sparse_tau=0;
+        o.steps=8;
+        o.sparse_start_step=8; expect(select().middle_tau==0); o.sparse_start_step=0;
+        o.sparse_middle_tau=0; expect(select().middle_tau==0);
+        o.sparse_middle_tau.reset();
+        o.sparse_tau=1.1f; expect(select().tau==1.1f && select().middle_tau==0); o.sparse_tau=0;
+        o.sparse_keep_percent=20; expect(select().keep==20 && select().middle_tau==0); o.sparse_keep_percent=0;
+        o.fast_sparse=false; expect(!select().active() && select().middle_tau==0); o.fast_sparse=true;
+        o.sparse_middle_tau=1.6f;
+        expect(select().tau==1.3f && select().middle_tau==1.6f);
+        o.steps=3; reject(select); o.steps=8;
         o.fast_sparse=false; reject(select); o.fast_sparse=true;
-        reject([&]{detail::routing(o,true,false,true,false,true);});
+        reject([&]{detail::routing(o,false,true,false,true);});
         o.sparse_middle_tau=-1; reject(select);
         o.sparse_middle_tau=std::numeric_limits<float>::quiet_NaN(); reject(select);
-        o.sparse_middle_tau=0;
-        o.sparse_start_step=3; expect(select().active() && o.first_sparse_step()==3);
-        o.sparse_start_step=2; expect(select().active() && o.first_sparse_step()==2);
-        o.sparse_start_step=1; reject(select);
-        o.sparse_start_step=4; reject(select);
+        o.sparse_middle_tau.reset();
+        o.sparse_start_step=1; expect(select().active());
+        o.sparse_start_step=4; expect(select().active());
+        o.sparse_start_step=9; reject(select);
         o.sparse_start_step=0;
-        expect(!detail::routing(o,false,true,true,false,true).active());
-        expect(!detail::routing(o,true,false,true,false,true).active());
-        expect(!detail::routing(o,true,true,false,false,true).active());
-        expect(!detail::routing(o,true,true,true,true,true).active());
-        expect(!detail::routing(o,true,true,true,false,false).active());
-        o.fast_sparse=false; expect(!select().active()); o.fast_sparse=true;
-        o.attention=Attention::sage; expect(!select().active()); o.attention=Attention::automatic;
-        o.steps=4; expect(!select().active()); o.steps=8;
-        o.video_shift=12; expect(!select().active()); o.video_shift=6;
-        o.adapters.clear(); expect(!select().active());
-        o.sparse_start_step=2; expect(!select().active());
-        o.sparse_tau=1.3f; reject(select);
-        o.mode=Mode::experimental; expect(select().tau==1.3f && o.first_sparse_step()==2);
-        o.sparse_start_step=0; expect(select().active() && o.first_sparse_step()==3);
-        o.sparse_start_step=2;
-        reject([&]{detail::routing(o,true,false,true,false,true);});
-        o.sparse_keep_percent=20; reject(select);
-        o.sparse_tau=0; reject(select);
-        o.sparse_start_step=3; expect(select().keep==20);
-        o.sparse_middle_tau=1.5f; reject(select);
+        reject([&]{detail::routing(o,false,true,false,true);});
+        reject([&]{detail::routing(o,true,false,false,true);});
+        reject([&]{detail::routing(o,true,true,true,true);});
+        reject([&]{detail::routing(o,true,true,false,false);});
+        o.attention=Attention::sage; expect(select().active());
+        o.attention=Attention::native; reject(select);
+        o.fast_sparse=false; expect(detail::denoiser_attention(o)==Attention::native);
+        o.fast_sparse=true; o.attention=Attention::automatic;
+        o.sparse_summaries=false;
+        for (auto mode:{Mode::quality,Mode::fast}) {
+            o.mode=mode;
+            o.sparse_tau=1.3f;
+            expect(select().tau==1.3f && o.first_sparse_step()==2);
+            o.steps=2; expect(select().active()); o.steps=8;
+            o.attention=Attention::cudnn; reject(select); o.attention=Attention::automatic;
+            o.fusion=Toggle::off; reject(select); o.fusion=Toggle::automatic;
+            reject([&]{detail::routing(o,false,true,false,true);});
+            o.sparse_keep_percent=20; reject(select);
+            o.sparse_tau=0; expect(select().keep==20);
+            o.sparse_start_step=3; expect(select().keep==20);
+            o.sparse_middle_tau=1.5f; reject(select);
+            o.sparse_start_step=0; o.sparse_keep_percent=0; o.sparse_middle_tau.reset();
+        }
     }
     check_int8();
     check_shards();
@@ -173,22 +263,85 @@ int main() try {
             expect(dst[count]==std::byte{0});
         }
     }
-    // Inject allocation failures rather than exhausting the real device.
-    auto allocate=[](std::size_t limit,bool pin_fail,Toggle graph,Toggle pinned) {
-        return detail::allocate_stack({630,10,10,10,100,6},true,graph,pinned,
-            [&](std::size_t i){ if (i==limit) throw AllocationFailure(false,100); },
-            [&]{ if (pin_fail) throw AllocationFailure(true,100); });
-    };
-    constexpr auto automatic=Toggle::automatic;
-    auto partial_stack=allocate(4,false,automatic,automatic);
-    expect(partial_stack.resident==2 && partial_stack.slots==2 && partial_stack.streamed==4 && partial_stack.peak==420);
-    auto sync=allocate(4,true,automatic,automatic);
-    expect(sync.resident==3 && sync.slots==1 && sync.streamed==3 && sync.peak==420);
-    expect(allocate(1,false,automatic,automatic).slots==1);
-    expect(allocate(6,true,Toggle::on,automatic).resident==6);
-    reject([&]{ allocate(0,false,automatic,automatic); });
-    reject([&]{ allocate(4,true,automatic,Toggle::on); });
-    reject([&]{ allocate(4,false,Toggle::on,automatic); });
+    // Placement follows the live memory budget independently of the sampler.
+    {
+        DenoiseOptions o;
+        expect(o.max_device_blocks==0);
+        o.reserve_bytes=30;
+        auto plan=[&](std::size_t free,std::span<const std::size_t> prefix={},
+                      bool original=false,bool observing=false) {
+            return detail::plan_stack(o,free,100,prefix,original,observing);
+        };
+        for (auto mode:{Mode::quality,Mode::fast}) {
+            o.mode=mode;
+            for (std::size_t n=1;n<=50;++n) {
+                const auto p=plan(30+n*100+99);
+                const auto slots=n==50 ? 0u : n==1 ? 1u : 2u;
+                expect(p.layers.slots==slots && p.layers.resident==n-slots);
+                expect(p.layers.streamed==50-p.layers.resident && p.layers.peak==n*100);
+                expect(p.graphs==(n==50) && p.pipeline==(n==50));
+            }
+        }
+        reject([&]{plan(129);});
+        reject([&]{plan(29);});
+        expect(plan(SIZE_MAX).layers.resident==50);
+        expect(!plan(5030,{},true).graphs && !plan(5030,{},false,true).pipeline);
+        o.steps=2; expect(!plan(5030).graphs);
+        o.steps=8;
+        o.graphs=Toggle::on;
+        reject([&]{plan(5029);});
+        reject([&]{plan(5030,{},true);});
+        reject([&]{plan(5030,{},false,true);});
+        expect(plan(5030).graphs && !plan(5030).pipeline);
+        o.graphs=Toggle::automatic;
+        o.prefetch=Toggle::on;
+        reject([&]{plan(130);});
+        o.prefetch=Toggle::off;
+        expect(plan(830).layers.resident==7 && !plan(5030).pipeline);
+        o.prefetch=Toggle::automatic;
+        o.max_device_blocks=50;
+        reject([&]{plan(5029);});
+        o.max_device_blocks=8;
+        expect(plan(5030).layers.resident==6);
+        reject([&]{plan(829);});
+        o.graphs=Toggle::on;
+        reject([&]{plan(5030);});
+        o.graphs=Toggle::automatic;
+        o.max_device_blocks=0;
+        std::array<std::size_t,50> prefix;
+        prefix.fill(90);
+        const auto warm=plan(30,prefix);
+        expect(warm.cached==50 && warm.graphs && !warm.pipeline);
+        const auto partial=plan(430,std::span(prefix).first(46));
+        expect(partial.cached==46 && partial.pipeline && partial.graphs);
+        expect(plan(429,std::span(prefix).first(46)).layers.resident==47);
+        // The reserve can reclaim a suffix of an old cache before allocation.
+        o.reserve_bytes=181;
+        const auto smaller=plan(0,prefix);
+        expect(smaller.cached==47 && smaller.layers.resident==45 && !smaller.graphs);
+        o.reserve_bytes=30;
+        o.max_device_blocks=8;
+        expect(plan(30,prefix).cached==8);
+        o.max_device_blocks=0;
+        int loads=0,pins=0;
+        detail::allocate_stack(partial,[&](auto i){expect(i==46u+loads++);},[&]{++pins;});
+        expect(loads==4 && pins==1);
+        detail::allocate_stack(warm,[&](auto){++loads;},[&]{++pins;});
+        expect(loads==4 && pins==1);
+        // Inject failures without exhausting the device. Never shrink or retry.
+        for (const auto& p:{plan(830),plan(5030)}) {
+            pins=loads=0;
+            reject([&]{detail::allocate_stack(p,[&](auto){++loads;},[&]{
+                ++pins; throw AllocationFailure(true,100);
+            });});
+            expect(pins==1 && loads==0);
+            pins=0;
+            reject([&]{detail::allocate_stack(p,[&](auto i){
+                ++loads; if(i==3) throw AllocationFailure(false,100);
+            },[&]{++pins;});});
+            expect(pins==1 && loads==4);
+        }
+    }
     Geometry target{2,4,6,4};
     std::array tags{1,0,1};
     auto layout = pack(target,tags);
@@ -216,6 +369,23 @@ int main() try {
     reject([&]{ pack(target,std::array{2}); });
     expect(decoded_frames(1)==1 && decoded_frames(5)==17 && decoded_frames(7)==22);
     expect(decoded_frames(12)==39 && decoded_frames(52)==175);
+    {
+        struct Layer { std::size_t bytes() const {return 100;} };
+        std::vector<Layer> layers(8);
+        detail::make_room(layers,300,300);
+        expect(layers.size()==8);
+        detail::make_room(layers,300,401);
+        expect(layers.size()==6);
+        detail::make_room(layers,0,900);
+        expect(layers.empty());
+        Fixture f;
+        const VideoGrid grid{102,84,48};
+        const auto fp32=detail::video_decode_bytes(f.path,grid,false,false,false,false);
+        const auto bf16=detail::video_decode_bytes(f.path,grid,true,true,true,false);
+        const auto fp8=detail::video_decode_bytes(f.path,grid,true,true,true,true);
+        expect(fp32>bf16 && bf16>fp8 && fp8>detail::rgb_workspace_bytes(grid));
+        expect(detail::crisp_decode_bytes(f.path,grid)>detail::crisp_decode_bytes(f.path,{7,8,8}));
+    }
     expect(detail::rgb_workspace_bytes({102,84,48})==174268416);
     expect(detail::rgb_workspace_bytes({7,16,16})==128u*1024*1024);
     reject([]{detail::rgb_workspace_bytes({102,84,48},{16,16});});
@@ -247,7 +417,8 @@ int main() try {
     expect(full.slots == 0 && full.resident == 6 && full.peak == 90);
     auto partial = plan_residency({99,10,10,20,10,6}, true);
     expect(partial.slots == 2 && partial.resident == 3 && partial.streamed == 3 && partial.peak == 80);
-    auto one = plan_residency({50,10,10,20,10,6}, true);
+    reject([]{ (void)plan_residency({50,10,10,20,10,6}, true); });
+    auto one = plan_residency({50,10,10,20,10,6}, false);
     expect(one.slots == 1 && one.resident == 0 && one.streamed == 6);
     reject([]{ (void)plan_residency({49,10,10,20,10,6}, false); });
     reject([]{ (void)plan_residency({SIZE_MAX,1,SIZE_MAX,0,10,6}, false); });

@@ -161,17 +161,17 @@ SagePlan::SagePlan(int n,std::span<int8_t> qk,std::span<int8_t> values):rows(n) 
     mean=Buffer<BF>(A);
     check_cuda(cudaFuncSetAttribute(kernel(),cudaFuncAttributeMaxDynamicSharedMemorySize,32768),"Sage shared memory");
 #ifdef UC_SM120
-    // Long requests use the same 128x64 traversal and tail handling.
-    if (n==32209 || (n>=96*1024 && n<=128*1024)) {
+    // Same bounds as SparsePlan, including partial final tiles.
+    if (n>=1024 && n<=128*1024) {
         int device;
         cudaDeviceProp prop{};
         check_cuda(cudaGetDevice(&device),"current device");
         check_cuda(cudaGetDeviceProperties(&prop,device),"device properties");
-        use_tma=prop.major==12 && prop.minor==0 && prop.multiProcessorCount==170 &&
-            prop.sharedMemPerBlockOptin>=sm120::shared_bytes &&
-            sm120::encode(key_map,k.data(),A,n,128) &&
-            sm120::encode(value_map,v.data(),(n+63)/64*64,A,64);
+        use_tma=prop.major==12 && prop.minor==0 && prop.sharedMemPerBlockOptin>=sm120::shared_bytes;
         if (use_tma) {
+            if (!sm120::encode(key_map,k.data(),A,n,128) ||
+                !sm120::encode(value_map,v.data(),(n+63)/64*64,A,64))
+                throw std::runtime_error("cannot encode Sage attention tensor maps");
             check_cuda(cudaFuncSetAttribute(sm120::attend<true>,cudaFuncAttributeMaxDynamicSharedMemorySize,
                        sm120::shared_bytes),"SM120 attention with peak shared memory");
             check_cuda(cudaFuncSetAttribute(sm120::attend<false>,cudaFuncAttributeMaxDynamicSharedMemorySize,

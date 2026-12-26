@@ -9,9 +9,9 @@ int main() try {
               << " | " << gpu.multiprocessors << " SMs | "
               << gpu.max_optin_shared_bytes_per_block << " B shared/block (opt-in) | "
               << (gpu.total_bytes >> 20) << " MiB VRAM\n";
-    if (gpu.major != 12 || gpu.minor != 0 || gpu.multiprocessors <= 0 ||
+    if (gpu.major <= 0 || gpu.multiprocessors <= 0 ||
         gpu.max_optin_shared_bytes_per_block <= 0 || gpu.total_bytes == 0) {
-        std::cerr << "Expected a usable SM 12.0 device at ordinal 0\n";
+        std::cerr << "Expected a usable CUDA device at ordinal 0\n";
         return 1;
     }
     try {

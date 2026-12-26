@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 project(use_undercrank LANGUAGES C CXX)
-find_package(undercrank 0.1 CONFIG REQUIRED)
+find_package(undercrank 0.2 CONFIG REQUIRED)
 
 add_executable(uc-c generate.c)
 set_target_properties(uc-c PROPERTIES C_STANDARD 11 LINKER_LANGUAGE CXX)

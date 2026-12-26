@@ -35,11 +35,16 @@ int main(int argc,char** argv) try {
     std::string mode=argv[7];
     const bool trace=mode=="trace" || mode.ends_with("-trace");
     if (mode.ends_with("-trace")) mode.resize(mode.size()-6);
-    if (mode=="balanced") opts.mode=Mode::balanced;
-    else if (mode=="cudnn") {opts.mode=Mode::balanced;opts.attention=Attention::cudnn;}
-    else if (mode=="experimental") opts.mode=Mode::experimental;
-    else if (mode=="fast") opts.mode=Mode::fast;
-    else if (mode!="trace") throw std::invalid_argument("unknown mode");
+    opts.mode=Mode::quality;
+    if (mode=="cudnn") opts.attention=Attention::cudnn;
+    else if (mode=="experimental" || mode=="fast") {
+        opts.mode=Mode::fast;
+        opts.fast_sparse=false;
+        if (mode=="experimental") opts.fp8_fc2=Toggle::on;
+    } else if (mode=="trace") {
+        opts.attention=Attention::native;
+        opts.fusion=opts.graphs=opts.prefetch=Toggle::off;
+    } else if (mode!="quality") throw std::invalid_argument("unknown test variant");
     auto start=std::chrono::steady_clock::now();
     opts.on_step=[&](int step) {
         auto now=std::chrono::steady_clock::now();

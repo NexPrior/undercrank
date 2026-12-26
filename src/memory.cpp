@@ -13,7 +13,9 @@ Residency plan_residency(MemoryBudget b, bool prefetch) {
     }
     const auto capacity = std::min(b.blocks, free / b.block);
     if (!capacity) throw std::length_error("no space for one GPU block");
-    const auto slots = capacity == b.blocks ? 0u : (prefetch && capacity > 1 ? 2u : 1u);
+    if (capacity < b.blocks && prefetch && capacity < 2)
+        throw std::invalid_argument("prefetch requires two transfer slots, increase max_device_blocks or disable prefetch");
+    const auto slots = capacity == b.blocks ? 0u : (prefetch ? 2u : 1u);
     const auto resident = capacity - slots;
     return {resident, b.blocks - resident, slots,
             b.available - b.reserve - free + capacity * b.block};

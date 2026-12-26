@@ -25,7 +25,8 @@ int main(int argc, char** argv) try {
             << "usage: undercrank generate REQUEST.json NEW_DIRECTORY\n"
                "       undercrank inspect FILE.safetensors|DIRECTORY\n"
                "       undercrank tokenize tokenizer.json TEXT...\n"
-               "       undercrank --help | --version\n";
+               "       undercrank --help | --version\n"
+               "REQUEST.json requires mode: quality or fast\n";
         return help ? 0 : 2;
     }
     const undercrank::Checkpoint weights(argv[2]);

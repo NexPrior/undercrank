@@ -63,14 +63,14 @@ __global__ void turbo_swiglu(const BF* x,const BF* up,const BF* wide,BF* out,int
                 int c=c0+n+j*8+l%4*2;
                 // Reproduce the BF16 add output, then round SiLU before multiplying.
                 auto load=[&](int b) {
-                    auto val=*reinterpret_cast<const __nv_bfloat162*>(wide+row*2*F+b*F+c);
+                    auto val=*reinterpret_cast<const __nv_bfloat162*>(wide+std::size_t(row)*2*F+b*F+c);
                     auto z=acc[b][i][j].a+2*r;
                     return __floats2bfloat162_rn(fmaf(z[0],scale,float(val.x)),fmaf(z[1],scale,float(val.y)));
                 };
                 auto gate=load(0),v=load(1);
                 float u=float(gate.x),h=float(gate.y);
                 auto result=__floats2bfloat162_rn(u/(1.f+expf(-u)),h/(1.f+expf(-h)))*v;
-                *reinterpret_cast<__nv_bfloat162*>(out+row*F+c)=result;
+                *reinterpret_cast<__nv_bfloat162*>(out+std::size_t(row)*F+c)=result;
             }
         }
     }

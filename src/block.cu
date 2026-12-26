@@ -432,7 +432,7 @@ void BlockWorkspace::enable_sage() {
     sage=std::make_unique<SagePlan>(capacity,
         std::span(mm.quantized.data(),mm.quantized.size()),
         std::span(reinterpret_cast<std::int8_t*>(norm.data()),norm.bytes()));
-    if (fuse && sage->use_tma && capacity>=96*1024) mm.enable_int8_fusion();
+    if (fuse && sage->use_tma) mm.enable_int8_fusion();
 }
 
 bool BlockWorkspace::prepare_qk(int rows,const BF* qn,const BF* kn,BlockInputs inputs,
@@ -499,6 +499,8 @@ void BlockWorkspace::forward_impl(const BlockWeights& w,BF* x,int rows,BlockInpu
         (main && (!inputs.time_vectors || !inputs.modulation_rows || !inputs.positions ||
                   !inputs.frequencies || inputs.time_count < 1 || inputs.time_count > max_times)))
         throw std::invalid_argument("invalid block inputs");
+    if (main && (sage || dense) && rows!=capacity)
+        throw std::invalid_argument("main block row count differs from the attention plan");
     if (fc1_rows) {
         // The short text refiner uses only the prefix for QKV and FC1.
         if ((!main && rows>fc1_rows) || (main && (rows!=capacity || !sage || !fuse ||
@@ -540,9 +542,11 @@ void BlockWorkspace::forward_impl(const BlockWeights& w,BF* x,int rows,BlockInpu
             trace(j ? "k" : "q",temp.data(),n*A);
         }
     }
-    const bool peak=prepared && sage->use_tma && sage->fuse_peak && w.out.quant==Quant::fp8;
-    if (sage && main && rows==capacity) sage->run(wide.data(),temp.data(),stream,prepared,peak ? maximum : nullptr);
-    else if (dense && main && rows==capacity) dense->run();
+    // Sparse kernels emit no activation maximum. Let the FP8 projection
+    // measure its own input, as it does for non-TMA attention.
+    const bool peak=prepared && !sage->sparse_active && sage->use_tma && sage->fuse_peak && w.out.quant==Quant::fp8;
+    if (sage && main) sage->run(wide.data(),temp.data(),stream,prepared,peak ? maximum : nullptr);
+    else if (dense && main) dense->run();
     else attention(wide.data(),temp.data(),rows,H,stream);
     if (trace) trace("attention",temp.data(),n*A);
     project(mm,w.out,temp.data(),norm.data(),rows,peak);
@@ -570,7 +574,7 @@ void BlockWorkspace::forward_impl(const BlockWeights& w,BF* x,int rows,BlockInpu
             auto input=norm.data()+std::size_t(first)*D;
             auto output=temp.data()+std::size_t(first)*F;
             project(mm,w.fc1,input,wide.data(),count,merge);
-            if (adapters && adapters->single_turbo && rows<=128*1024 && !down && w.fc1.quant==Quant::int8_convrot) {
+            if (adapters && !down) {
                 const auto& updates=adapters->layers.at(w.number)[2];
                 if (updates.size()==1 && turbo_swiglu(mm,updates.front(),
                         adapters->scratch.data()+std::size_t(first)*updates.front().rank,

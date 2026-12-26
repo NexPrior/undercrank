@@ -19,9 +19,6 @@ struct Matmul {
     cudaStream_t stream;
     cublasHandle_t handle{};
     cublasLtHandle_t lt{};
-    cublasLtMatmulAlgo_t qkv_algo{}, fc1_algo{};
-    bool qkv_checked=false, qkv_selected=false;
-    bool fc1_checked=false, fc1_selected=false;
     bool int8_fusion=false;
     void enable_int8_fusion();
     // Keep algorithm selection stable for small FP8 and biased BF16 projections.
@@ -45,7 +42,7 @@ struct Matrix {
 
 struct VideoFC1 {
     cublasLtMatmulAlgo_t algo{};
-    bool checked=false, selected=false;
+    int rows=0;
 };
 void biased_bf16(Matmul& m,const BF* w,const BF* bias,const BF* x,BF* y,int rows,int in,int out,
                  VideoFC1* plan=nullptr);

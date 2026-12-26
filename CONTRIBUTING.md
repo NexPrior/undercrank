@@ -22,8 +22,10 @@ does not establish the improvement in generation time.
 ## Scope and provenance
 
 Keep changes focused. Add a regression test where possible. Document any
-new defaults and explicit fallback behavior. For external code, record the
-source revision, license and modifications. Keep model files, private prompts,
+new defaults. Preserve the requested inference settings across input sizes
+and adapter combinations. Plan memory use and transfers before execution.
+Report incompatible settings and allocation failures to the caller.
+For external code, record the source revision, license and modifications. Keep model files, private prompts,
 real input media, generated outputs, credentials and machine-specific paths
 out of patches and logs. See [security guidance](SECURITY.md) for sensitive
 reports.

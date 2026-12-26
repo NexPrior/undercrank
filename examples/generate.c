@@ -6,7 +6,7 @@ int main(int argc, char **argv) {
     uc_request request = uc_default_request();
     if (request.abi_version != UC_ABI_VERSION) return 1;
     if (argc == 2 && !strcmp(argv[1], "--defaults")) {
-        printf("ABI %u, %d steps\n", request.abi_version, request.steps);
+        printf("ABI %u, mode required, %d steps\n", request.abi_version, request.steps);
         return 0;
     }
     if (argc != 6) {
@@ -20,7 +20,8 @@ int main(int argc, char **argv) {
     request.width = 768;
     request.height = 448;
     request.seed = 42;
-    request.mode = UC_BALANCED;
+    request.mode = UC_QUALITY;
+    request.attention = UC_NATIVE;
 
     uc_session *session = NULL;
     uc_result *result = NULL;

@@ -40,7 +40,9 @@ struct Request {
     Toggle reuse_conditions=Toggle::automatic, keep_layers=Toggle::automatic;
     // Video-only output still uses joint denoising. Skip PCM decoding and Stage::audio.
     bool decode_audio=true;
-    bool fp8_video_ffn=false; // Opt-in mixed precision for decoder FFNs only.
+    Toggle video_fusion=Toggle::automatic;
+    Attention video_attention=Attention::automatic;
+    Toggle fp8_video_ffn=Toggle::automatic; // Video decoder FFNs only.
 };
 
 struct ConditionStats {
@@ -65,7 +67,7 @@ struct Result {
 };
 
 // Use one session per worker on a fixed CUDA device. Model files are immutable
-// for its lifetime. Only the last condition and complete main stack are cached.
+// for its lifetime. The last condition and resident main layers can be cached.
 class Session {
     struct Impl;
     std::unique_ptr<Impl> impl_;

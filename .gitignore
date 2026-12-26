@@ -27,6 +27,7 @@
 *.webp
 *~
 /install/
+/install-*/
 /out/
 *.rgb
 *.f32le

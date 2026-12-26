@@ -1,6 +1,8 @@
 #include <undercrank/generate.hpp>
 #include <undercrank/tokenizer.hpp>
 #include "condition.hpp"
+#include "allocate.hpp"
+#include <optional>
 #include "prefetch.hpp"
 #include <undercrank/gpu.hpp>
 #include <undercrank/audio.hpp>
@@ -89,11 +91,7 @@ struct Guard {
     }
     ~Guard(){busy.clear();}
 };
-bool active(Toggle flag,bool preferred) {
-    if (flag==Toggle::automatic) return preferred;
-    if (flag==Toggle::on || flag==Toggle::off) return flag==Toggle::on;
-    throw std::invalid_argument("invalid cache setting");
-}
+using detail::active;
 }
 struct Session::Impl {
     Models models;
@@ -110,6 +108,8 @@ void Session::clear() {
     impl_->resident.layers.clear();
 }
 Result generate(const Models& m,const Request& request,const Progress& progress) {
+    if (request.keep_layers==Toggle::on || request.reuse_conditions==Toggle::on)
+        throw std::invalid_argument("explicit caching requires a persistent Session");
     auto once=request;
     once.reuse_conditions=once.keep_layers=Toggle::off;
     return Session(m).run(once,progress);
@@ -120,25 +120,19 @@ Result Session::run(const Request& request,const Progress& progress) {
     auto report=[&](Stage stage,int step=0) {
         if (progress && !progress(stage,step,request.denoise.steps)) throw Cancelled();
     };
+    const auto backend=detail::denoiser_attention(request.denoise);
+    detail::validate_placement(request.denoise);
     auto g=geometry(request.frames,request.height,request.width);
     auto options=request.denoise;
     if (options.steps<1 || options.steps>4096) throw std::invalid_argument("invalid step count");
+    detail::remove_disabled(options.adapters);
     if (m.task!=Task::ref2va) for (const auto& a:options.adapters)
         if (a.kind==AdapterKind::ref_turbo_v11) throw std::invalid_argument("Ref Turbo requires Ref2VA");
-    bool reduced=options.mode==Mode::fast || options.mode==Mode::experimental;
-    if (request.bf16_video==Toggle::off) reduced=false;
-    else if (request.bf16_video!=Toggle::automatic && !(reduced && request.bf16_video==Toggle::on))
-        throw std::invalid_argument("BF16 decoder requires fast or experimental");
-    bool crisp=!m.crisp_vae.empty();
-    if (crisp && (!reduced || request.bf16_video!=Toggle::automatic))
-        throw std::invalid_argument("CrispVAE requires fast or experimental and automatic BF16 setting");
-    if (request.fp8_video_ffn && (!reduced || (!crisp && options.fusion==Toggle::off)))
-        throw std::invalid_argument("FP8 video FFN needs a BF16 GPU decoder");
-    Standardization vstats(m.video_vae_dir,24), astats(m.audio_vae_dir,32);
-    report(Stage::text);
-    bool optimize=options.mode!=Mode::reference;
-    bool cache=active(request.reuse_conditions,optimize);
-    bool keep=active(request.keep_layers,optimize) && options.max_device_blocks==50;
+    const bool crisp=!m.crisp_vae.empty();
+    const auto [reduced,gpu_rgb,fp8_ffn,video_cudnn]=detail::decoder_options(request,crisp);
+    detail::require_backends(backend,video_cudnn);
+    bool cache=active(request.reuse_conditions,true);
+    bool keep=active(request.keep_layers,true);
     std::vector<Reference> refs;
     std::vector<MediaReference> media;
     if (m.task==Task::fl2va) {
@@ -163,21 +157,32 @@ Result Session::run(const Request& request,const Progress& progress) {
         } else {
             auto [frames,h,w]=VideoGrid{item.frames,item.height,item.width};
             if (h<32 || w<32 || h>8192 || w>8192 || h%32 || w%32 ||
-                (video_clip ? frames<22 || frames>request.frames || frames%17!=5 : frames!=1) ||
+                (video_clip ? frames<22 || frames>2450 || frames%17!=5 : frames!=1) ||
                 item.rgb.size()!=std::size_t(frames)*h*w*3 ||
-                h*w<(video_clip ? 4096 : 65536) || (!video_clip && !item.pcm.empty()))
+                h*w>8192*1024 || (!video_clip && !item.pcm.empty()))
                 throw std::invalid_argument("invalid or unaligned RGB reference");
         }
         if (item.pcm.size()%2 || item.pcm.size()>2ull*4096*800)
             throw std::invalid_argument("bad stereo reference length");
         for (float f:item.pcm) if (!std::isfinite(f)) throw std::invalid_argument("nonfinite PCM");
         int count=int((item.pcm.size()/2+799)/800);
-        int frames=video_clip ? std::min(item.frames,std::max(1,(item.frames-5)/17)*17+5) : item.frames;
-        int tokens=video_clip ? ((frames+16)/17)*5-3 : frames;
+        int tokens=video_clip ? ((item.frames+16)/17)*5-3 : item.frames;
         refs.push_back({item.kind,{tokens,item.height/16,item.width/16,count}});
     }
+    const bool needs_audio=request.decode_audio ||
+        std::ranges::any_of(media,[](const auto& item){return !item.pcm.empty();});
+    if (needs_audio && m.audio_vae_dir.empty())
+        throw std::invalid_argument("audio input or decoding requires an audio VAE");
+    report(Stage::text);
+    Standardization vstats(m.video_vae_dir,24);
+    std::optional<Standardization> astats;
+    if (needs_audio) astats.emplace(m.audio_vae_dir,32);
     bool hit=cache && impl_->condition.matches(request,media);
-    if (!hit || !keep) impl_->resident.layers.clear();
+    impl_->resident.automatic=request.keep_layers==Toggle::automatic;
+    auto& layers=impl_->resident.layers;
+    if (!keep) layers.clear();
+    if (options.max_device_blocks && layers.size()>std::size_t(options.max_device_blocks))
+        layers.erase(layers.begin()+options.max_device_blocks,layers.end());
     Result result;
     Condition fresh;
     // Keep only one generation of features. Always compare the original RGB
@@ -196,7 +201,7 @@ Result Session::run(const Request& request,const Progress& progress) {
     auto& text=state.text;
     auto& tags=state.tags;
     auto& paths=result.conditioning;
-    const bool prefetch=active(options.prefetch,optimize);
+    const bool prefetch=active(options.prefetch,true);
     std::future<std::unique_ptr<detail::PreparedStack>> preparation;
     std::future<std::size_t> pages;
     // Destroy the promise before joining the worker on early exits. A broken
@@ -204,14 +209,7 @@ Result Session::run(const Request& request,const Progress& progress) {
     std::future<std::vector<float>> image;
     std::promise<void> language_ready;
     if (!hit) {
-        bool pipeline=prefetch;
-        if (pipeline && options.prefetch==Toggle::automatic) {
-            std::size_t free,total;
-            check_cuda(cudaMemGetInfo(&free,&total),"conditioning headroom");
-            pipeline=free>=(16ull<<30);
-        }
-        if (pipeline && media.size()==1 && !fresh.media[0].vision && media[0].kind==ReferenceKind::image &&
-            media[0].height*media[0].width>=1024*1024) {
+        if (prefetch && media.size()==1 && !fresh.media[0].vision && media[0].kind==ReferenceKind::image) {
             int device;
             check_cuda(cudaGetDevice(&device),"conditioning device");
             image=std::async(std::launch::async,[device,dir=m.video_vae_dir,ref=media[0],
@@ -275,8 +273,10 @@ Result Session::run(const Request& request,const Progress& progress) {
             preparation=std::async(std::launch::async,prepare_stack,std::cref(m),std::cref(options));
             result.pipeline.parallel_model=true;
         }
+        if (!layers.empty() && impl_->resident.automatic)
+            impl_->resident.prepare(detail::language_bytes(encoder,ids.size(),prefetch));
         if (image.valid()) language_ready.set_value();
-        paths.text_prefetch=pipeline && !encoder.original_text() && ids.size()>=1024;
+        paths.text_prefetch=prefetch;
         text=detail::language(encoder,ids,features,{},paths.text_prefetch);
         if (cache) for (auto [index,pos]:stills)
             fresh.media[index].vision=std::make_unique<VisionFeatures>(std::move(features[pos]));
@@ -294,11 +294,10 @@ Result Session::run(const Request& request,const Progress& progress) {
         auto shape=refs[idx].size;
         auto& encoded=state.media[idx];
         if (!item.rgb.empty()) {
-            int frames=std::min(item.frames,std::max(1,(item.frames-5)/17)*17+5);
             auto& latent=encoded.visual;
-            if (image.valid()) latent=image.get();
-            else if (!hit && latent.empty()) latent=encode_video(m.video_vae_dir,{frames,item.height,item.width},
-                                     item.rgb.first(std::size_t(frames)*item.height*item.width*3));
+            if (!hit && latent.empty())
+                latent=image.valid() ? image.get() :
+                    encode_video(m.video_vae_dir,{item.frames,item.height,item.width},item.rgb);
             if (latent.size()!=std::size_t(shape.frames)*shape.height*shape.width*24)
                 throw std::runtime_error("visual reference length mismatch");
             auto noise=rng.draw(latent.size());
@@ -313,7 +312,7 @@ Result Session::run(const Request& request,const Progress& progress) {
             if (!hit) mean=encode_audio(Checkpoint(m.audio_vae_dir/"diffusion_pytorch_model.safetensors"),item.pcm);
             if (mean.size()!=std::size_t(shape.audio)*64) throw std::runtime_error("audio reference length mismatch");
             for (std::size_t i=0;i<mean.size();++i)
-                audio[audio_start++]=(mean[i]-astats.mean[i%32])/astats.stdev[i%32];
+                audio[audio_start++]=(mean[i]-astats->mean[i%32])/astats->stdev[i%32];
         }
     }
     if (start!=std::size_t(layout.fixed_video)*96 || audio_start!=std::size_t(layout.fixed_audio)*32)
@@ -341,41 +340,33 @@ Result Session::run(const Request& request,const Progress& progress) {
         return detail::run_denoise(Checkpoint(m.transformer),layout,text,video,audio,options,{},
                                    keep ? &impl_->resident : nullptr);
     };
-    try { result.stats=run_stack(); }
-    catch (const AllocationFailure&) {
-        // The old stack is moved out before step 1. If it is still here
-        // we can reclaim it and retry setup without repeating any callback.
-        if (impl_->resident.layers.empty()) throw;
-        impl_->resident.layers.clear();
-        result.stats=run_stack();
-    }
+    result.stats=run_stack();
     prepared.reset();
     result.stats.reused_conditions=hit;
     if (!hit && cache) impl_->condition=std::move(fresh);
-    // Keep a safety margin for the official decoder, activations and handles.
-    if (result.stats.free_after_load < ((reduced ? 6ull : 10ull)<<30))
-        impl_->resident.layers.clear();
     if (!std::equal(pinned_video.begin(),pinned_video.end(),video.begin()) ||
         !std::equal(pinned_audio.begin(),pinned_audio.end(),audio.begin()))
         throw std::runtime_error("conditioning rows changed during denoising");
     report(Stage::video,options.steps);
+    if (!layers.empty() && impl_->resident.automatic) {
+        VideoGrid grid{g.frames,g.height,g.width};
+        auto bytes=crisp ? detail::crisp_decode_bytes(m.crisp_vae,grid) :
+            detail::video_decode_bytes(m.video_vae_dir,grid,reduced,gpu_rgb,video_cudnn,fp8_ffn);
+        impl_->resident.prepare(bytes);
+    }
+    result.stats.retained_blocks=layers.size();
     if (pages.valid()) result.pipeline.decoder_advised_bytes=pages.get();
     patches(g,[&](auto i,auto p,int c){ z[p*24+c]=crisp ? video[start+i] : vstats.restore(c,video[start+i]); });
-    bool video_sdpa=false;
-#ifdef UC_HAS_CUDNN
-    video_sdpa=(options.mode==Mode::experimental || result.stats.sparse_updates>0) &&
-               options.attention==Attention::automatic;
-#endif
-    if (reduced && !crisp && options.fusion!=Toggle::off) {
+    if (gpu_rgb) {
         if (!detail::decode_rgb(m.video_vae_dir,{g.frames,g.height,g.width},z,{},result.rgb,
-                                video_sdpa,&result.video_decode,prefetch,request.fp8_video_ffn))
-            throw std::runtime_error("GPU RGB decoding unavailable, disable fusion for host blending");
+                                video_cudnn,&result.video_decode,prefetch,fp8_ffn))
+            throw std::runtime_error("GPU RGB decoding unavailable, disable video fusion for host blending");
     } else {
-        if (crisp) result.video_decode={"crisp",request.fp8_video_ffn?"fp8_ffn":"decoder_override"};
+        if (crisp) result.video_decode={"crisp",fp8_ffn?"fp8_ffn":"decoder_override"};
         else if (reduced) result.video_decode={"host_rgb_bf16","fusion_disabled"};
         else result.video_decode={"host_rgb_fp32",request.bf16_video==Toggle::off ?
                                                     "bf16_disabled":"mode_precision"};
-        auto raw=crisp ? decode_crisp(m.crisp_vae,m.video_vae_dir,{g.frames,g.height,g.width},z,request.fp8_video_ffn)
+        auto raw=crisp ? decode_crisp(m.crisp_vae,m.video_vae_dir,{g.frames,g.height,g.width},z,fp8_ffn)
                        : decode_video(m.video_vae_dir,{g.frames,g.height,g.width},z,{},reduced);
         if (raw.size()!=std::size_t(request.frames)*request.height*request.width*3)
             throw std::runtime_error("unexpected reconstructed video length");
@@ -390,7 +381,7 @@ Result Session::run(const Request& request,const Progress& progress) {
     if (request.decode_audio) {
         report(Stage::audio,options.steps);
         audio.erase(audio.begin(),audio.begin()+audio_start);
-        for (std::size_t i=0;i<audio.size();++i) audio[i]=astats.restore(i%32,audio[i]);
+        for (std::size_t i=0;i<audio.size();++i) audio[i]=astats->restore(i%32,audio[i]);
         result.pcm=decode_audio(Checkpoint(m.audio_vae_dir/"diffusion_pytorch_model.safetensors"),audio);
         for (auto f:result.pcm) if (!std::isfinite(f)) throw std::runtime_error("nonfinite audio");
     }

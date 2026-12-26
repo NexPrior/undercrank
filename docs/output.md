@@ -1,6 +1,6 @@
 # Playback and diagnostics
 
-The CLI writes three files to a new directory. For the example in the README,
+By default the CLI writes three files to a new directory. For the example in the README,
 the raw byte counts are `124 × 448 × 768 × 3` for video and `165600 × 2 × 4`
 for audio. The audio duration is rounded to a 40 Hz grid.
 
@@ -9,6 +9,9 @@ for audio. The audio duration is rounded to a 40 Hz grid.
 | `video.rgb` | Packed RGB8 in frame, row, column, channel order, 24 fps |
 | `audio.f32le` | All left samples followed by all right samples, float32 little-endian, 32 kHz |
 | `result.json` | Dimensions, rates, seed, execution paths, memory statistics and timing |
+
+With `"decode_audio": false`, the CLI omits `audio.f32le` and reports
+zero samples. The muxing example below assumes audio decoding is enabled.
 
 ## Make a playable file
 
@@ -33,6 +36,11 @@ The example encodes a lossy viewing copy. Keep the raw buffers for numeric check
 - `generation_seconds` starts before the CLI reads the request and ends after
   inference returns. `with_raw_io_seconds` also covers writing the raw buffers.
   Neither measures MP4 encoding. OS page caching can affect both numbers.
+- `max_device_blocks` records the request (0 for automatic planning).
+  `device_blocks` is the planned capacity, equal to `resident` plus
+  `slots`. `slots` is 0 for full residency, 1 for synchronous streaming
+  and 2 for overlapped streaming. `retained_blocks` counts cached blocks
+  after planning for decode. The single-use CLI retains none.
 - `resident` and `streamed` count main transformer blocks. Zero streamed
   blocks still allows initial uploads, conditioning and decoder transfers.
   `free_after_load` is a snapshot in bytes, not peak free memory.
@@ -44,13 +52,19 @@ The example encodes a lossy viewing copy. Keep the raw buffers for numeric check
 
 ## Common failures
 
-- **Missing backend** — Build the optional backend or select `balanced`.
+- **Missing backend** — Build the requested backend. For the standard
+  build select `"mode": "quality"` and `"attention": "native"` explicitly.
+- **Sparse attention unavailable** — Check the [requirements](guide.md#fast-schedule).
+  To run dense SageAttention, set `fast_sparse` to false and remove explicit
+  sparse settings.
 - **Missing reference** — Ref2VA needs an image, clip or audio input. For
   text alone, use FL2VA with the corresponding transformer.
-- **Out of memory** — Leave graphs on automatic, reduce `max_device_blocks`
-  or reduce the canvas or length. Host streaming needs additional system RAM.
-  The block limit cannot cap all temporary activation and decoder allocations.
+- **Out of memory** — Omit `max_device_blocks` for automatic placement.
+  When forcing graph replay all layers must fit. Activation and decoder
+  storage also depend on input size. A failed pinned host allocation stops
+  the request. Explicitly disabling prefetch avoids these staging buffers.
 - **Raw input size mismatch** — Check the byte counts, image dimensions and
   sample layout. PNG, JPEG, WAV and MP4 containers require conversion first.
 - **Cancelled** — The CLI exits with code 130 on cooperative cancellation.
-  Check available disk space before retrying a failed write in a new directory.
+- **Write failed** — Check available disk space and permissions. Use a new
+  directory for the next run.

@@ -1,5 +1,6 @@
 #include "block.cuh"
 #include "video_ffn.cuh"
+#include "video_rgb.hpp"
 #include "attention.cuh"
 #include "stats.hpp"
 #include <undercrank/video.hpp>
@@ -461,6 +462,18 @@ struct Decoder {
     }
 };
 } // namespace
+
+// The file bounds resident BF16 parameters. Window attention and the
+// full-resolution detail pass have disjoint temporary lifetimes.
+std::size_t detail::crisp_decode_bytes(const std::filesystem::path& path,VideoGrid g) {
+    const std::size_t area=std::size_t(g.height)*g.width;
+    const auto n=g.frames*area+5*((g.frames+4)/5);
+    const auto tile=std::min<std::size_t>(n,Decoder::batch);
+    const auto live=n*width+tile*(width+16384+8192)+area*group;
+    const auto windows=4*width*(n+5*area+10);
+    const auto frames=area*(2*3072+256*(3+3+16+32+144+16+6+3*(4*3+2*6+16)));
+    return std::filesystem::file_size(path)+(live+std::max(windows,frames))*sizeof(BF);
+}
 
 std::vector<float> decode_crisp(const std::filesystem::path& path,const std::filesystem::path& directory,
                                 VideoGrid g,std::span<const float> latent,bool fp8_ffn) {

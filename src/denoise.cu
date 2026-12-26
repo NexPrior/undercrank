@@ -232,6 +232,19 @@ Buffer<detail::BF> detail::refine(const Checkpoint& ck,BlockWorkspace& ws,std::s
     return result;
 }
 
+void detail::require_backends(Attention denoiser,bool video_cudnn) {
+#ifndef UC_HAS_CUDNN
+    if (denoiser==Attention::cudnn)
+        throw std::invalid_argument("cuDNN required: build with UC_CUDNN=ON or set attention=native");
+    if (video_cudnn)
+        throw std::invalid_argument("cuDNN required: build with UC_CUDNN=ON or set video_attention=native");
+#endif
+#ifndef UC_HAS_SAGE
+    if (denoiser==Attention::sage)
+        throw std::invalid_argument("SageAttention required: build with UC_SAGE_ROOT");
+#endif
+}
+
 DenoiseStats denoise(const Checkpoint& ck,const PackedLayout& p,std::span<const float> text,
                      std::span<float> video,std::span<float> audio,DenoiseOptions opt,const Observer& observe) {
     return detail::run_denoise(ck,p,text,video,audio,std::move(opt),observe,nullptr);
@@ -239,38 +252,33 @@ DenoiseStats denoise(const Checkpoint& ck,const PackedLayout& p,std::span<const 
 DenoiseStats detail::run_denoise(const Checkpoint& ck,const PackedLayout& p,std::span<const float> text,
                      std::span<float> video,std::span<float> audio,DenoiseOptions opt,const Observer& observe,
                      Resident* retained,std::span<const std::unique_ptr<Checkpoint>> prepared) {
+    const auto backend=denoiser_attention(opt);
+    require_backends(backend,false);
     validate_layout(p);
     require(video.size()==p.video.size()*96 && audio.size()==p.audio.size()*32 &&
             text.size()==std::size_t(p.text_rows)*5120,"latent shape mismatch");
-    require(opt.steps>0 && opt.steps<=4096 && opt.condition_time>=0 && opt.condition_time<=1 &&
-            opt.max_device_blocks>0 && opt.max_device_blocks<=50,"bad denoise options");
+    require(opt.steps>0 && opt.steps<=4096 && opt.condition_time>=0 && opt.condition_time<=1,"bad denoise options");
+    validate_placement(opt);
+    if (prepared.empty()) remove_disabled(opt.adapters);
     auto vs=schedule(opt.steps,opt.video_shift), as=schedule(opt.steps,opt.audio_shift);
     ck.validate_h3();
     const bool original=ck.original_dit();
-    auto enabled=[](Toggle setting,bool fallback) {
-        if (setting==Toggle::automatic) return fallback;
-        if (setting!=Toggle::off && setting!=Toggle::on) throw std::invalid_argument("invalid feature switch");
-        return setting==Toggle::on;
-    };
-    require(opt.mode==Mode::reference || opt.mode==Mode::balanced || opt.mode==Mode::fast ||
-            opt.mode==Mode::experimental,"unsupported denoise mode");
-    bool optimize=opt.mode!=Mode::reference;
-    bool use_prefetch=enabled(opt.prefetch,optimize);
-    bool use_graphs=enabled(opt.graphs,optimize && !observe && !original && opt.steps>=3);
-    require(!original || !use_graphs,"original H3 uses step-specific AdaLN pointers, disable CUDA graphs");
-    require(!observe || !use_graphs,"layer traces require disabling CUDA graphs");
     Stream s;
     int n=p.rows();
-    Adapters deltas(opt.adapters,opt.integrated_turbo || has_baked_turbo(ck),n,s,prepared);
-    const bool approximate=opt.mode==Mode::fast || opt.mode==Mode::experimental;
-    const bool sage=opt.attention==Attention::sage || (opt.attention==Attention::automatic && approximate);
-    const bool fusion=enabled(opt.fusion,optimize);
+    bool external_turbo=std::any_of(opt.adapters.begin(),opt.adapters.end(),[](const Adapter& a) {
+        return a.kind==AdapterKind::ref_turbo_v11;
+    });
+    Adapters deltas(opt.adapters,opt.integrated_turbo || (external_turbo && has_baked_turbo(ck)),n,s,prepared);
+    const bool sage=backend==Attention::sage;
+    const bool fusion=active(opt.fusion,true);
     // Restrict the aliasing layout to long, fused Sage requests. The short
     // refiner must fit in the FC1 tile without touching the output region.
-    bool compact=!original && n>=65536 && sage && approximate && fusion && !observe && p.text_rows<=n/4;
+    bool compact=!original && n>=65536 && sage && fusion && !observe && p.text_rows<=n/4;
     bool int8_stack=!original;
-    for (int i=0; (compact || int8_stack) && i<50; ++i) {
+    bool eligible=false;
+    for (int i=0; !original && i<50; ++i) {
         const auto prefix="blocks."+std::to_string(i)+".";
+        eligible|=ck.at(prefix+"mlp.fc2.weight").quant==Quant::fp8_weight_only;
         auto qkv=ck.at(prefix+"attn.qkv_proj.weight").quant;
         auto fc1=ck.at(prefix+"mlp.fc1.weight").quant;
         compact=compact && fused_projections(qkv,fc1) && (opt.adapters.empty() || is_int8(qkv));
@@ -278,12 +286,21 @@ DenoiseStats detail::run_denoise(const Checkpoint& ck,const PackedLayout& p,std:
                    is_int8(ck.at(prefix+"attn.out_proj.weight").quant) &&
                    is_int8(ck.at(prefix+"mlp.fc2.weight").quant);
     }
+    // Reclaim cache space before allocating a larger workspace on a warm
+    // session. Count the live activation buffers plus the transient refiner.
+    if (retained && !retained->layers.empty()) {
+        const auto rows=std::max<std::size_t>(32,(n+15)/16*16);
+        const auto chunk=compact ? std::max<std::size_t>(32,(n+63)/64*16) : rows;
+        const auto activations=(rows*(2*D+96+F)+2*chunk*F)*sizeof(BF)+rows*F;
+        const auto refiner=(original ? 736ull : 390ull)<<20;
+        const auto scratch=std::size_t(D)*F*sizeof(BF);
+        retained->prepare(activations+refiner+scratch+std::size_t(p.text_rows)*D*sizeof(BF));
+    }
     BlockWorkspace ws(n,4,s,compact);
     if (!opt.adapters.empty()) ws.adapters=&deltas;
-    bool eligible=ck.at("blocks.0.mlp.fc2.weight").quant==Quant::fp8_weight_only;
     ws.fuse=fusion;
-    ws.fp8_fc2=enabled(opt.fp8_fc2,opt.mode==Mode::experimental && eligible);
-    require(!ws.fp8_fc2 || (opt.mode==Mode::experimental && eligible),"FP8 FC2 requires experimental and weight-only FP8");
+    ws.fp8_fc2=active(opt.fp8_fc2,false);
+    require(!ws.fp8_fc2 || eligible,"FP8 FC2 requires at least one weight-only FP8 layer");
     Buffer<float> tmp(std::min(tile,std::size_t(n))*D);
     auto context=refine(ck,ws,text,p.text_rows,tmp.data());
     // Refinement has synchronized. For an all-INT8 stack even the smallest
@@ -292,24 +309,17 @@ DenoiseStats detail::run_denoise(const Checkpoint& ck,const PackedLayout& p,std:
     constexpr auto tile_bytes=max_int8_tile*(F+2*F*sizeof(int));
     if (int8_stack && n/4>=max_int8_tile+48 && ws.mm.quantized.bytes()>=tile_bytes)
         ws.mm.scratch=Buffer<std::byte>();
-    require(opt.attention==Attention::automatic || opt.attention==Attention::native ||
-            opt.attention==Attention::cudnn || opt.attention==Attention::sage,"unknown attention backend");
-    require(!sage || approximate,"quantized attention requires fast or experimental");
-    bool fused=opt.attention==Attention::cudnn;
-#ifdef UC_HAS_CUDNN
-    if (!sage && opt.attention==Attention::automatic && optimize && n>=1024) fused=true;
-#endif
     if (sage) ws.enable_sage();
     // validate_layout checks strict ordering. A suffix of this length cannot
     // contain gaps. At least one complete 128-query group must fit.
     const int first=p.video[p.fixed_video];
     const bool suffix=n-first==int(p.video.size())-p.fixed_video && (first+127)/128<n/128;
-    auto route=routing(opt,int8_stack,sage && ws.sage->use_tma,fusion,bool(observe),suffix);
+    auto route=routing(opt,sage && ws.sage->use_tma,fusion,bool(observe),suffix);
     const bool sparse=route.active();
     if (sparse) {
-        ws.sage->enable_sparse(first,route.keep,opt.mode==Mode::fast || opt.sparse_summaries,route.tau,s);
+        ws.sage->enable_sparse(first,route.keep,opt.sparse_summaries,route.tau,s);
     }
-    if (fused) ws.dense=std::make_unique<DensePlan>(n,ws.wide.data(),ws.temp.data(),s);
+    if (backend==Attention::cudnn) ws.dense=std::make_unique<DensePlan>(n,ws.wide.data(),ws.temp.data(),s);
     Media v(ck,"video",96,p.fixed_video,p.video,video,s);
     Media a(ck,"audio",32,p.fixed_audio,p.audio,audio,s);
     Buffer<BF> x(std::size_t(n)*D);
@@ -355,56 +365,38 @@ DenoiseStats detail::run_denoise(const Checkpoint& ck,const PackedLayout& p,std:
     // Four INT8 matrices, per-output scales, norms and FP32 AdaLN need
     // at most 389101056 bytes with the validated pruned H3 dimensions.
     const std::size_t block_bound=(original ? 736ull : int8_stack ? 372ull : 390ull)<<20;
-    bool reuse=retained && retained->layers.size()==50 && opt.max_device_blocks==50 && opt.reserve_bytes<=available;
-    if (!reuse && retained && !retained->layers.empty()) {
-        retained->layers.clear();
-        check_cuda(cudaMemGetInfo(&available,&total),"reclaimed budget");
-    }
-    require(opt.reserve_bytes<=available,"insufficient free memory after reserve");
-    auto budget=std::min(available-opt.reserve_bytes,opt.max_device_blocks*block_bound);
-    if (reuse) budget=50*block_bound;
+    std::array<std::size_t,main_blocks> sizes{};
+    const auto previous=retained ? retained->layers.size() : 0;
+    for (std::size_t i=0;i<previous;++i) sizes.at(i)=retained->layers[i].bytes();
+    const auto plan=plan_stack(opt,available,block_bound,std::span(sizes).first(previous),original,bool(observe));
+    const auto cached=plan.cached;
+    const bool use_graphs=plan.graphs;
+    if (previous>cached) retained->layers.erase(retained->layers.begin()+cached,retained->layers.end());
     DenoiseStats stats{};
     stats.sparse_reason=route.reason;
     stats.sparse_tau=route.tau;
-    stats.sparse_middle_tau=opt.sparse_middle_tau;
+    stats.sparse_middle_tau=route.middle_tau;
     stats.fp8_fc2=ws.fp8_fc2;
-    stats.attention=sage ? Attention::sage : fused?Attention::cudnn:Attention::native;
+    stats.attention=backend;
     std::vector<BlockWeights> layers;
-    if (reuse) layers.swap(retained->layers);
-    stats.reused_layers=reuse;
+    if (cached) layers.swap(retained->layers);
+    stats.reused_layers=cached>0;
     layers.reserve(50);
     using HostBuffer=Buffer<std::byte,true>;
     std::array<HostBuffer,2> staging{HostBuffer{},HostBuffer{}};
-    // Reserve all device storage before any kernels consume the stack. A failed
-    // allocation can still downgrade to the ordinary streaming plan here.
-    const bool defer=compact && int8_stack && !reuse && use_prefetch && use_graphs &&
-                     opt.graphs!=Toggle::on && budget>=50*block_bound;
+    const bool defer=plan.pipeline;
+    stats.layers=plan.layers;
+    stats.pipelined_upload=defer;
     auto pin=[&] {
         staging={HostBuffer(block_bound),HostBuffer(block_bound)};
         stats.pinned_bytes=2*block_bound;
     };
-    stats.layers=allocate_stack({budget,0,0,0,block_bound,50},use_prefetch,opt.graphs,opt.prefetch,
+    allocate_stack(plan,
         [&](std::size_t i) {
-            if (reuse) return;
             layers.emplace_back(ck,int(i),s,false,defer);
             require(layers.back().bytes()<=block_bound,"block exceeds memory estimate");
             if (!defer) stats.uploaded_bytes+=layers.back().bytes();
         },pin);
-    if (defer && !stats.layers.slots) {
-        try {
-            pin();
-            stats.pipelined_upload=true;
-        } catch (const AllocationFailure&) {
-            if (opt.prefetch==Toggle::on) throw;
-        }
-    }
-    if (defer && !stats.pipelined_upload) {
-        for (std::size_t i=0;i<layers.size();++i) {
-            layers[i].load(ck,int(i),s);
-            stats.uploaded_bytes+=layers[i].bytes();
-        }
-    }
-    if (stats.layers.slots) use_graphs=false;
     auto capacity=layers.size();
     check_cuda(cudaMemGetInfo(&stats.free_after_load,&total),"memory after main stack upload");
     // Streamed blocks rotate through two DMA slots. The CPU waits only for
@@ -424,9 +416,9 @@ DenoiseStats detail::run_denoise(const Checkpoint& ck,const PackedLayout& p,std:
         // warm-up graph for a routed step with the same modulation shape.
         bool routed=sparse && step+1>=opt.first_sparse_step();
         if (sparse) ws.sage->sparse_active=routed;
-        const bool middle=opt.middle_sparse_step(step+1);
-        if (routed && opt.sparse_middle_tau)
-            ws.sage->set_sparse_tau(middle ? opt.sparse_middle_tau : route.tau);
+        const bool middle=routed && route.middle_step(step+1);
+        if (routed && route.middle_tau)
+            ws.sage->set_sparse_tau(middle ? route.middle_tau : route.tau);
         if (routed) ++stats.sparse_updates;
         trace("text",context);
         int level_count;
@@ -462,8 +454,9 @@ DenoiseStats detail::run_denoise(const Checkpoint& ck,const PackedLayout& p,std:
             // The first pass runs the same fused chain without capturing DMA
             // or event waits into graphs that will replay on subsequent steps.
             ws.forward_stack(layers,x.data(),n,in,[&](std::size_t i) {
+                if (i<cached) return;
                 const auto slot=i%2;
-                if (i>=2) ready[slot].sync();
+                if (i>=cached+2) ready[slot].sync();
                 layers[i].load(ck,int(i),copy,false,&staging[slot]);
                 ready[slot].record(copy);
                 ready[slot].wait(s);
@@ -529,7 +522,10 @@ DenoiseStats detail::run_denoise(const Checkpoint& ck,const PackedLayout& p,std:
     check_cuda(cudaMemcpyAsync(audio.data(),a.sample.data(),audio.size_bytes(),cudaMemcpyDeviceToHost,s),"audio");
     s.sync();
     if (sparse) stats.sparse_retained_percent=ws.sage->retained_percent(stats.sparse_updates*50,s);
-    if (retained && layers.size()==50) layers.swap(retained->layers);
+    if (retained) {
+        layers.erase(layers.begin()+resident,layers.end());
+        layers.swap(retained->layers);
+    }
     return stats;
 }
 } // namespace undercrank

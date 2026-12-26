@@ -16,7 +16,8 @@
   "width": 768,
   "height": 448,
   "seed": 42,
-  "mode": "balanced",
+  "mode": "quality",
+  "attention": "native",
   "steps": 8,
   "video_shift": 6,
   "audio_shift": 3

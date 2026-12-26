@@ -56,21 +56,18 @@ cmake --build build-sm89 --parallel 4
 | SM 89, standard build | Compiled the library and CLI with CUDA 13.2. No inference test on SM 89 hardware. |
 | Other configurations | Untested |
 
-Start with `balanced` and native attention. The GPU must support the operations
-used by the checkpoint and backend, including BF16 tensor operations and, for
-some paths, FP8 matrix multiplication. Layer streaming helps with model size.
+Start with `"mode": "quality"` and `"attention": "native"`. The GPU must
+support the operations used by the checkpoint and backend, including BF16
+tensor operations and, for some paths, FP8 matrix multiplication. Layer streaming helps with model size.
 It cannot eliminate the memory needed for activations and decoder workspaces.
 
 The specialized attention and INT8 projection kernels require a SageAttention
-build targeting only `120`. At runtime those paths also check for compute
-capability 12.0, 170 streaming multiprocessors, sufficient shared memory and
-compatible shapes. Other configurations use alternative paths where available.
-Automatic sparse selection stays off when the specialized attention path is
-unavailable. Explicit unsupported sparse requests fail.
-
-The GPU test suite includes a `device` check for the tuning system's compute
-capability. It will fail on a different architecture even if the standard
-library builds there. This test is separate from the inference code.
+build targeting only `120`, `120-real` or `120-virtual`. At runtime those
+paths check for compute capability 12.0, sufficient shared memory and
+compatible shapes. Sparse attention requires this path. A request that
+needs it fails when the path is unavailable. For dense SageAttention
+select `"fast_sparse": false` and omit explicit sparse thresholds.
+The device test checks that the GPU reports usable resources.
 
 ## Optional accelerated build
 
@@ -89,9 +86,11 @@ cmake --install build-fast --prefix "$PWD/install-fast"
 ```
 
 The backends can be enabled independently. SageAttention headers are adapted
-in the build tree. cuDNN must also be discoverable at runtime. A default
-build supports `reference` and `balanced`. Automatic `fast` and `experimental`
-attention require SageAttention. See [dependency terms](../THIRD_PARTY.md).
+in the build tree. cuDNN must also be discoverable at runtime. For the standard
+build explicitly select native attention in Quality. The automatic Quality
+backend requires cuDNN. Fast uses SageAttention and the standard Fast video
+decoder uses cuDNN. To use native video attention set `video_attention`
+to `native`. See [dependency terms](../THIRD_PARTY.md).
 
 ## Use the installed package
 
@@ -111,7 +110,7 @@ For the accelerated archive use a fresh build directory and
 with C++ enabled, link an existing executable as follows.
 
 ```cmake
-find_package(undercrank 0.1 CONFIG REQUIRED)
+find_package(undercrank 0.2 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE undercrank::undercrank)
 ```
 
@@ -130,5 +129,25 @@ build-examples/uc-cpp models/tokenizer/tokenizer.json models/qwen-int8.safetenso
   models/fl2va.safetensors models/vae models/audio_vae
 ```
 
-Use matching headers and libraries. The preview version and `UC_ABI_VERSION`
-identify this build and request layout. Cross-release ABI stability is not guaranteed.
+## Upgrading from 0.1
+
+Version 0.2 uses C ABI 2 and changes the request and result layouts.
+Rebuild C and C++ applications and update any FFI bindings together with the
+library. Start a fresh build directory and install into an empty prefix.
+
+1. Set the mode on every request. Choose `quality` for dense inference
+   or `fast` for approximate inference. The old `reference`, `balanced` and
+   `experimental` names are no longer accepted. Replace any stored numeric
+   mode values with the new constants.
+2. For C, initialize with `uc_default_request()`, then set `request.mode`
+   to `UC_QUALITY` or `UC_FAST`. Move sparse and decoder options onto
+   `uc_request` and replace specialized generation calls with `uc_generate`.
+   For C++, set `request.denoise.mode`. See the [execution options](guide.md#execution-options).
+3. Check explicit overrides. A standard build needs `attention=native` in
+   Quality. Fast now enables [dynamic sparsity](guide.md#fast-schedule)
+   and FP8 video feed-forward layers by default. A conflicting override
+   or missing backend causes an error.
+4. Omit `max_device_blocks` or set it to 0 for [automatic placement](guide.md#memory-planning).
+   An explicit 50 requires full residency throughout denoising.
+
+Cross-release ABI stability is not guaranteed.
